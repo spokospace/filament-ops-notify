@@ -119,13 +119,18 @@ With a `channels` list:
 
 - **Each channel is a separate delivery**, with its own row in the history and its own queued job,
   rate limit, retries and burst guard. A channel that fails does not hold up the others, and
-  **Resend** on a failed row sends to that row's channel and topic only.
+  **Resend** on a failed row sends to that row's channel only, not to the others again.
+  It follows the rules as they are now, so a rule you have fixed since (a mistyped channel, a
+  deleted topic) is used: an event that now has one destination goes there, and one with several
+  goes to the row's channel with its current topic. Only when the row's channel is no longer in
+  the list does the resend go to the channel and topic stored in the row.
 - **The topic goes to Telegram channels only**: the rule's `topic`, or the message's `->topic()`,
   applies to every listed channel with the Telegram driver. Other drivers get no topic.
 - **A listed channel that cannot be used is skipped**: one that is not defined, whose driver is not
   registered, or that reports it is not configured (Telegram: no bot token or chat id). Each skip
   writes a warning to the app log and no row to the history. When every listed channel is skipped,
-  the message is not sent.
+  the message is not sent: `sendNow()` throws `MessageSkipped` naming the skipped channels, and
+  *Send test* shows the same text.
 - `send()` and `sendNow()` return the first channel's log row, and `destinationFor()` the first
   destination. `OpsNotify::sendAll()` and `OpsNotify::destinationsFor()` give all of them.
   `sendNow()` tries every channel and then throws the first failure, if there was one.

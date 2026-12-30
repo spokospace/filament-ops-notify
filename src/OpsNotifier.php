@@ -122,7 +122,8 @@ class OpsNotifier
 
     /**
      * @internal send() to one given destination instead of the routed ones, for resending a log
-     *           row where it went the first time. The switches that silence the event still apply.
+     *           row to one channel only (see resendDestination()). The switches that silence the
+     *           event still apply.
      */
     public function sendTo(OpsMessage $message, Destination $destination): ?OpsNotifyLog
     {
@@ -158,15 +159,17 @@ class OpsNotifier
      * delivered to each of them, even when one fails; the first failure is then thrown once all
      * were tried. Returns the first channel's log row.
      *
-     * @throws MessageSkipped when notifications are disabled globally or for this event.
+     * @throws MessageSkipped when notifications are disabled globally or for this event, or when
+     *                        none of the channels the event's rule lists can be used.
      * @throws ChannelException when the channel rejects the message.
      * @throws Throwable on misconfiguration (unknown channel or driver); the log row is marked failed.
      */
     public function sendNow(OpsMessage $message): ?OpsNotifyLog
     {
-        $destinations = $this->resolveDestinations($message, warn: true);
+        $skipped = [];
+        $destinations = $this->resolveDestinations($message, warn: true, skipped: $skipped);
 
-        return $this->deliverNow($message, $destinations);
+        return $this->deliverNow($message, $destinations, $skipped);
     }
 
     /**
@@ -181,11 +184,57 @@ class OpsNotifier
         return $this->deliverNow($message, $this->accepts($message) ? [$destination] : []);
     }
 
-    /** False when the message must not be sent at all: notifications are off globally or for its event. */
+    /**
+     * @internal False when the message must not be sent at all: notifications are off globally
+     *           or for its event. Says nothing about whether its channels can be used.
+     */
     public function accepts(OpsMessage $message): bool
     {
         return $this->isEnabled()
             && RoutingRules::sends(RoutingRules::ruleFor((array) config('ops-notify.events', []), $message->event));
+    }
+
+    /**
+     * @internal Why the message would go nowhere, or null when it has a destination: for telling
+     *           the user before queueing, since send() itself only logs a warning.
+     */
+    public function skipReason(OpsMessage $message): ?MessageSkipped
+    {
+        $skipped = [];
+
+        if ($this->resolveDestinations($message, warn: false, skipped: $skipped) !== []) {
+            return null;
+        }
+
+        return $skipped === [] ? MessageSkipped::for($message->event) : MessageSkipped::channelsUnusable($message->event, $skipped);
+    }
+
+    /**
+     * @internal Where resending a log row's message goes. The event is routed again, so a rule
+     *           corrected since the failure (a mistyped channel, a deleted topic) is followed:
+     *
+     *           - one destination now: that one;
+     *           - several: the one on the row's channel, with its current topic, so the channels
+     *             that got their own rows are not sent to again;
+     *           - several, none on the row's channel (or none usable at all): the row's own.
+     *
+     * @param  Destination  $original  Where the row went (OpsNotifyLog::destination()).
+     */
+    public function resendDestination(OpsMessage $message, Destination $original): Destination
+    {
+        $current = $this->destinationsFor($message);
+
+        if (count($current) === 1) {
+            return $current[0];
+        }
+
+        foreach ($current as $destination) {
+            if ($destination->channel === $original->channel) {
+                return $destination;
+            }
+        }
+
+        return $original;
     }
 
     /**
@@ -220,10 +269,13 @@ class OpsNotifier
     /**
      * @param  bool  $warn  Log a warning for each listed channel that is left out: when sending,
      *                      not when only asking where a message would go.
+     * @param  list<string>  $skipped  Filled with the names of the listed channels left out.
      * @return list<Destination>
      */
-    private function resolveDestinations(OpsMessage $message, bool $warn): array
+    private function resolveDestinations(OpsMessage $message, bool $warn, array &$skipped = []): array
     {
+        $skipped = [];
+
         if (! $this->isEnabled()) {
             return [];
         }
@@ -250,14 +302,16 @@ class OpsNotifier
         foreach ($listed as $name) {
             try {
                 $channel = $this->channels->channel($name);
-                $skipped = $channel->isConfigured() ? null : 'the channel is not configured.';
+                $reason = $channel->isConfigured() ? null : 'the channel is not configured.';
             } catch (Throwable $e) {
-                $skipped = $e->getMessage();
+                $reason = $e->getMessage();
             }
 
-            if ($skipped !== null) {
+            if ($reason !== null) {
+                $skipped[] = $name;
+
                 if ($warn) {
-                    Log::warning('[ops-notify] Skipped channel "'.$name.'" for "'.$message->event.'": '.$skipped);
+                    Log::warning('[ops-notify] Skipped channel "'.$name.'" for "'.$message->event.'": '.$reason);
                 }
 
                 continue;
@@ -297,14 +351,15 @@ class OpsNotifier
 
     /**
      * @param  list<Destination>  $destinations
+     * @param  list<string>  $skipped  Listed channels that were left out as unusable.
      *
      * @throws MessageSkipped when there is no destination.
      * @throws Throwable the first failure, once every destination was tried.
      */
-    private function deliverNow(OpsMessage $message, array $destinations): ?OpsNotifyLog
+    private function deliverNow(OpsMessage $message, array $destinations, array $skipped = []): ?OpsNotifyLog
     {
         if ($destinations === []) {
-            throw MessageSkipped::for($message->event);
+            throw $skipped === [] ? MessageSkipped::for($message->event) : MessageSkipped::channelsUnusable($message->event, $skipped);
         }
 
         $logs = [];

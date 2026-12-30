@@ -72,7 +72,7 @@ OpsMessage::make('build.completed')
 | `button(string $label, string $url)` | Inline URL button |
 | `topic(int\|string\|null)` / `channel(?string)` | Override routing |
 | `send(): ?OpsNotifyLog` | Queues the message. **Never throws**; problems are logged as warnings |
-| `sendNow(): ?OpsNotifyLog` | Delivers synchronously. Throws `MessageSkipped` (disabled) or `ChannelException` (rejected) |
+| `sendNow(): ?OpsNotifyLog` | Delivers synchronously. Throws `MessageSkipped` (disabled, or no listed channel usable) or `ChannelException` (rejected) |
 
 `send()` is safe in request code, such as saving an inquiry. A broken notification setup never
 breaks the request that triggered it.

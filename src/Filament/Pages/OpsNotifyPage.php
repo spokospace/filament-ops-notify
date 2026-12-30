@@ -255,12 +255,16 @@ class OpsNotifyPage extends Page implements HasTable
                     ->icon(Heroicon::OutlinedArrowPath)
                     ->visible(fn (OpsNotifyLog $record): bool => $record->status === DeliveryStatus::Failed)
                     ->action(function (OpsNotifyLog $record): void {
-                        // Same path as real messages: through the queue unless it is sync. Only to
-                        // the row's own channel and topic: the event's other channels got their
-                        // own rows, and routing the message again would send to all of them.
+                        // Routed by the current rules, so a rule fixed since the failure is
+                        // followed, but to one channel only: the event's other channels got
+                        // their own rows, and sending to all of them again would duplicate those.
+                        $message = $record->toMessage();
+                        $destination = app(OpsNotifier::class)->resendDestination($message, $record->destination());
+
+                        // Same path as real messages: through the queue unless it is sync.
                         $sent = app(QueueStatus::class)->isSync()
-                            ? $this->deliverNow($record->toMessage(), $resent, $record->destination())
-                            : $this->queue($record->toMessage(), $resent, $record->destination());
+                            ? $this->deliverNow($message, $resent, $destination)
+                            : $this->queue($message, $resent, $destination);
 
                         if (! $sent) {
                             return;
@@ -312,8 +316,14 @@ class OpsNotifyPage extends Page implements HasTable
     {
         $notifier = app(OpsNotifier::class);
 
-        if ($only === null ? $notifier->destinationFor($message) === null : ! $notifier->accepts($message)) {
-            Notification::make()->warning()->title(Trans::get('actions.not_sent'))->body(MessageSkipped::for($message->event)->getMessage())->send();
+        $skipped = match (true) {
+            $only === null => $notifier->skipReason($message),
+            $notifier->accepts($message) => null,
+            default => MessageSkipped::for($message->event),
+        };
+
+        if ($skipped !== null) {
+            Notification::make()->warning()->title(Trans::get('actions.not_sent'))->body($skipped->getMessage())->send();
 
             return false;
         }

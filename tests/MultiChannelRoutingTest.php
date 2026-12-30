@@ -4,6 +4,7 @@ use Filament\Facades\Filament;
 use Filament\Forms\Components\Field;
 use Filament\Forms\Components\Hidden;
 use Filament\Forms\Components\Select;
+use Filament\Notifications\Notification;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
@@ -77,6 +78,13 @@ describe('routing precedence', function () {
         'empty channels falls back to the default' => [['channels' => []], null, ['telegram']],
         'repeated names are sent once' => [['channels' => ['push', 'telegram', 'push']], null, ['push', 'telegram']],
         'blank names are ignored' => [['channels' => ['', null, 'push']], null, ['push']],
+        'whitespace-only names are ignored' => [['channels' => ['  ', "\t", 'push']], null, ['push']],
+        'padded names are trimmed' => [['channels' => [' push ', "telegram\n"]], null, ['push', 'telegram']],
+        'a padded repeat is still sent once' => [['channels' => ['push', ' push ']], null, ['push']],
+        'non-string entries are ignored' => [['channels' => [1, true, ['push'], 1.5, 'push']], null, ['push']],
+        'only unusable entries fall back to channel' => [['channel' => 'push', 'channels' => [' ', null, 7]], null, ['push']],
+        'only unusable entries fall back to the default' => [['channels' => [' ', null, 7]], null, ['telegram']],
+        'a single name instead of a list' => [['channels' => ' push '], null, ['push']],
         'the message channel overrides the list' => [['channels' => ['telegram', 'push']], 'push', ['push']],
         'the message channel overrides the legacy channel' => [['channel' => 'push'], 'telegram', ['telegram']],
         'a disabled rule sends nowhere' => [['enabled' => false, 'channels' => ['telegram', 'push']], null, []],
@@ -203,6 +211,25 @@ describe('fan-out', function () {
 });
 
 describe('failure isolation', function () {
+    it('never throws from send() or sendAll() when routing itself fails', function () {
+        // Routing reads the stored settings first: a database that is down fails right there.
+        $settings = Mockery::mock(SettingsStore::class);
+        $settings->shouldReceive('apply')->andThrow(new RuntimeException('Database is down.'));
+        $notifier = new OpsNotifier(app(ChannelManager::class), $settings);
+        routeTo(['channels' => ['telegram', 'push']]);
+        Log::spy();
+
+        expect($notifier->send(OpsMessage::make('inquiry.created')))->toBeNull()
+            ->and($notifier->sendAll(OpsMessage::make('inquiry.created')))->toBe([])
+            ->and($notifier->sendTo(OpsMessage::make('inquiry.created'), new Destination('push')))->toBeNull()
+            ->and(RecordingChannel::$sent)->toBe([])
+            ->and(OpsNotifyLog::query()->count())->toBe(0);
+
+        Log::shouldHaveReceived('warning')
+            ->times(3)
+            ->withArgs(fn (string $line): bool => str_contains($line, 'Could not send "inquiry.created": Database is down.'));
+    });
+
     it('still delivers to the other channels on the sync queue', function (array $channels) {
         routeTo(['channels' => $channels]);
         telegramFails();
@@ -336,13 +363,47 @@ describe('channels that cannot be used', function () {
         Log::shouldNotHaveReceived('warning');
     });
 
-    it('sends nothing when every listed channel is skipped', function () {
-        routeTo(['channels' => ['slack']]);
+    it('sends nothing when every listed channel is skipped, and says which', function (array $channels, string $expected) {
+        secondChannel(['configured' => false], 'quiet');
+        routeTo(['channels' => $channels]);
 
         expect(OpsMessage::make('inquiry.created')->send())->toBeNull()
-            ->and(OpsNotifyLog::query()->count())->toBe(0)
-            ->and(fn () => OpsMessage::make('inquiry.created')->title('Now')->sendNow())->toThrow(MessageSkipped::class);
+            ->and(fn () => OpsMessage::make('inquiry.created')->title('Now')->sendNow())->toThrow(MessageSkipped::class, $expected)
+            ->and(OpsNotify::skipReason(OpsMessage::make('inquiry.created'))?->getMessage())->toBe($expected)
+            ->and(OpsNotifyLog::query()->count())->toBe(0);
+    })->with([
+        'one channel' => [['slack'], 'The only channel listed for the [inquiry.created] event cannot be used: slack. It is not defined or not configured.'],
+        'several channels' => [['slack', 'quiet'], 'None of the channels listed for the [inquiry.created] event can be used: slack, quiet. They are not defined or not configured.'],
+    ]);
+
+    it('keeps the disabled wording for a disabled event, and none for one that is sent', function () {
+        routeTo(['enabled' => false, 'channels' => ['slack']]);
+
+        expect(fn () => OpsMessage::make('inquiry.created')->sendNow())->toThrow(MessageSkipped::class, 'Notifications are disabled globally or for the [inquiry.created] event.')
+            ->and(OpsNotify::skipReason(OpsMessage::make('inquiry.created'))?->getMessage())->toBe('Notifications are disabled globally or for the [inquiry.created] event.');
+
+        routeTo(['channels' => ['slack', 'push']]);
+
+        expect(OpsNotify::skipReason(OpsMessage::make('inquiry.created')))->toBeNull();
     });
+
+    it('names the skipped channels in the panel\'s test message', function (bool $viaQueue) {
+        fakeBotRights();
+        Http::fake(['*/getMe' => Http::response(['ok' => true, 'result' => ['username' => 'bot']])]);
+        Filament::setCurrentPanel('admin');
+        $this->actingAs($this->admin());
+        config(['queue.default' => 'database']);
+        Queue::fake();
+        routeTo(['channels' => ['slack']], 'ops.test');
+
+        Livewire::test(OpsNotifyPage::class)
+            ->callAction('sendTest', data: ['text' => 'hello', 'via_queue' => $viaQueue])
+            ->assertNotified(Notification::make()->warning()->title('Not sent')
+                ->body('The only channel listed for the [ops.test] event cannot be used: slack. It is not defined or not configured.'));
+
+        Queue::assertNothingPushed();
+        expect(OpsNotifyLog::query()->count())->toBe(0);
+    })->with(['through the queue' => [true], 'right away' => [false]]);
 });
 
 describe('resend', function () {
@@ -371,8 +432,7 @@ describe('resend', function () {
             ->and($failed->fresh()->status)->toBe(DeliveryStatus::Resent);
     });
 
-    it('goes to the row\'s channel and topic only through the queue', function () {
-        // The rules have changed since the row was written: it still goes where it went.
+    it('goes to the row\'s channel only through the queue', function () {
         routeTo(['channels' => ['telegram', 'push'], 'topic' => '5']);
         config(['queue.default' => 'database']);
         Queue::fake();
@@ -386,6 +446,77 @@ describe('resend', function () {
         Queue::assertPushed(SendOpsMessage::class, 1);
         Queue::assertPushed(SendOpsMessage::class, fn (SendOpsMessage $job): bool => $job->destination == new Destination('push'));
         expect(OpsNotifyLog::query()->latest('id')->first())->channel->toBe('push')->topic->toBeNull();
+    });
+
+    /** A failed row as the panel finds it, written when the rules were still wrong. */
+    function failedRow(string $channel, ?string $topic = null, ?OpsMessage $message = null): OpsNotifyLog
+    {
+        return OpsNotifyLog::query()->create([
+            'channel' => $channel, 'topic' => $topic, 'event' => 'inquiry.created', 'level' => 'info', 'title' => 'Hi',
+            'payload' => ($message ?? OpsMessage::make('inquiry.created')->title('Hi'))->toArray(), 'status' => DeliveryStatus::Failed,
+        ]);
+    }
+
+    it('follows a channel name fixed in a single-channel rule', function (array $rule) {
+        routeTo($rule);
+        $failed = failedRow('pussh');
+
+        Livewire::test(OpsNotifyPage::class)->callTableAction('resend', $failed)->assertNotified('Sent');
+
+        expect(RecordingChannel::$sent)->toBe([['channel' => 'push', 'topic' => null, 'event' => 'inquiry.created']])
+            ->and(OpsNotifyLog::query()->latest('id')->first())->channel->toBe('push')->status->toBe(DeliveryStatus::Sent)
+            ->and($failed->fresh()->status)->toBe(DeliveryStatus::Resent);
+    })->with([
+        'channel' => [['channel' => 'push']],
+        'channels with one name' => [['channels' => ['push']]],
+    ]);
+
+    it('follows a fixed topic', function (array $rule) {
+        routeTo($rule);
+        config(['queue.default' => 'database']);
+        Queue::fake();
+        $failed = failedRow('telegram', '99');
+
+        Livewire::test(OpsNotifyPage::class)->callTableAction('resend', $failed)->assertNotified('Queued');
+
+        Queue::assertPushed(SendOpsMessage::class, 1);
+        Queue::assertPushed(SendOpsMessage::class, fn (SendOpsMessage $job): bool => $job->destination == new Destination('telegram', '5'));
+        expect(OpsNotifyLog::query()->latest('id')->first())->channel->toBe('telegram')->topic->toBe('5');
+    })->with([
+        'single-channel rule' => [['topic' => '5']],
+        'multi-channel rule' => [['channels' => ['push', 'telegram'], 'topic' => '5']],
+    ]);
+
+    it('falls back to the row\'s own destination when its channel has left a multi-channel rule', function () {
+        secondChannel(name: 'sms');
+        secondChannel(name: 'pager');
+        routeTo(['channels' => ['sms', 'pager'], 'topic' => '5']);
+        $failed = failedRow('push', '7');
+
+        Livewire::test(OpsNotifyPage::class)->callTableAction('resend', $failed)->assertNotified('Sent');
+
+        expect(RecordingChannel::$sent)->toBe([['channel' => 'push', 'topic' => '7', 'event' => 'inquiry.created']])
+            ->and(OpsNotifyLog::query()->latest('id')->first())->channel->toBe('push')->topic->toBe('7')
+            ->and($failed->fresh()->status)->toBe(DeliveryStatus::Resent);
+    });
+
+    it('falls back to the row\'s own destination when no listed channel can be used', function () {
+        routeTo(['channels' => ['slack']]);
+        $failed = failedRow('push');
+
+        Livewire::test(OpsNotifyPage::class)->callTableAction('resend', $failed)->assertNotified('Sent');
+
+        expect(RecordingChannel::$sent)->toBe([['channel' => 'push', 'topic' => null, 'event' => 'inquiry.created']]);
+    });
+
+    it('keeps following a channel and topic the message itself named', function () {
+        secondChannel(name: 'sms');
+        routeTo(['channels' => ['telegram', 'sms'], 'topic' => '5']);
+        $failed = failedRow('push', '4', OpsMessage::make('inquiry.created')->channel('push')->topic(4));
+
+        Livewire::test(OpsNotifyPage::class)->callTableAction('resend', $failed)->assertNotified('Sent');
+
+        expect(RecordingChannel::$sent)->toBe([['channel' => 'push', 'topic' => '4', 'event' => 'inquiry.created']]);
     });
 
     it('is refused for an event that has been disabled since', function () {

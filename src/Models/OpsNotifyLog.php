@@ -79,7 +79,7 @@ class OpsNotifyLog extends Model
         return OpsMessage::fromArray(($this->payload ?? []) + ['event' => $this->event, 'title' => $this->title]);
     }
 
-    /** Where the row's message went: a resend goes there again, not through the routing rules. */
+    /** Where the row's message went. A resend goes there only when the current rules do not say better. */
     public function destination(): Destination
     {
         return new Destination($this->channel, $this->topic);

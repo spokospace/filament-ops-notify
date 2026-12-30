@@ -34,9 +34,13 @@ final class RoutingRules
     }
 
     /**
-     * The channels a rule's `channels` list names, each once, in order. [] when the rule has no
-     * such list or an empty one: its `channel`, else the default channel, then applies. A
-     * `channels` list wins over a `channel` in the same rule.
+     * The `channels` key alone: the names a rule's `channels` list holds, trimmed, each once, in
+     * order; blank and non-string entries are dropped. [] when the rule has no such list or
+     * nothing usable in it: its `channel`, else the default channel, then applies. A `channels`
+     * list wins over a `channel` in the same rule.
+     *
+     * This is what decides fan-out (each name is its own delivery, and an unusable one is
+     * skipped). Use channels() to ask which channels a rule names at all.
      *
      * Not to be confused with `forward_notifications.channels`, which names Laravel's
      * notification channels (mail, database, ...).
@@ -58,8 +62,10 @@ final class RoutingRules
     }
 
     /**
-     * The channels a rule sends to by name: listedChannels(), else its `channel`. [] when the
-     * rule names none and the default channel applies.
+     * Both keys: every channel a rule names, whichever way: listedChannels(), else its single
+     * `channel`. [] when the rule names none and the default channel applies. For describing a
+     * rule (the Settings form); routing itself treats the two keys differently, see
+     * OpsNotifier::destinationsFor().
      *
      * @param  array<string, mixed>  $rule  From ruleFor().
      * @return list<string>
