@@ -141,6 +141,21 @@ it('lets a failed delivery through to the queue while the rate limiter\'s cache 
     expect(fn () => workQueuedMessage($job))->toThrow(ChannelException::class, 'Telegram API 502');
 });
 
+it('lets a failed delivery through to the queue without blaming a working rate limiter', function () {
+    RateLimiter::for(SendOpsMessage::RATE_LIMITER, fn (SendOpsMessage $job) => SendOpsMessage::limits($job));
+    Http::swap(new Factory);
+    Http::fake(['*/sendMessage' => Http::response(['ok' => false, 'description' => 'Bad Gateway'], 502)]);
+    Log::spy();
+
+    $job = (new SendOpsMessage(OpsMessage::make('redis.down'), new Destination('telegram', null)))->withFakeQueueInteractions();
+
+    // The cache works: the delivery is tried once, and its error is the job's, not the limiter's.
+    expect(fn () => workQueuedMessage($job))->toThrow(ChannelException::class, 'Telegram API 502');
+
+    Http::assertSentCount(1);
+    Log::shouldNotHaveReceived('warning');
+});
+
 it('renders the Ops Notify page while the cache is down, with the error on the connection line', function () {
     Filament::setCurrentPanel('admin');
     $this->actingAs($this->admin());

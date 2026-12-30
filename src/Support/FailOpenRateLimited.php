@@ -2,7 +2,6 @@
 
 namespace Spokospace\OpsNotify\Support;
 
-use DateTimeInterface;
 use Illuminate\Queue\Middleware\RateLimited;
 use Illuminate\Support\Facades\Log;
 use Throwable;
@@ -23,39 +22,57 @@ class FailOpenRateLimited extends RateLimited
      */
     protected function handleJob($job, $next, array $limits)
     {
+        // Only the limiter's cache calls are guarded. Anything else that throws (the job itself, a
+        // bug in this class) must reach the queue instead of passing for a cache outage.
+        foreach ($limits as $limit) {
+            try {
+                $tooMany = $this->limiter->tooManyAttempts($limit->key, $limit->maxAttempts);
+            } catch (Throwable $e) {
+                return $this->sendUnthrottled($job, $next, $e);
+            }
+
+            if (! $tooMany) {
+                continue;
+            }
+
+            if (! $this->shouldRelease) {
+                return false;
+            }
+
+            // The property only exists from laravel/framework 12.13; reading it through ?? is safe before that.
+            $releaseAfter = $this->releaseAfter ?? null;
+
+            if (! $releaseAfter) {
+                try {
+                    $releaseAfter = $this->getTimeUntilNextRetry($limit->key);
+                } catch (Throwable $e) {
+                    return $this->sendUnthrottled($job, $next, $e);
+                }
+            }
+
+            return $job->release($releaseAfter);
+        }
+
         try {
-            $wait = $this->secondsToWait($limits);
+            foreach ($limits as $limit) {
+                $this->limiter->hit($limit->key, $limit->decaySeconds);
+            }
         } catch (Throwable $e) {
-            // Only the limiter is guarded: an exception from the job itself must reach the queue.
-            Log::warning('[ops-notify] Rate limiter unavailable, sending without throttling: '.$e->getMessage());
-
-            return $next($job);
+            return $this->sendUnthrottled($job, $next, $e);
         }
 
-        if ($wait === null) {
-            return $next($job);
-        }
-
-        return $this->shouldRelease ? $job->release($wait) : false;
+        return $next($job);
     }
 
     /**
-     * How long the job has to wait (seconds or a time), or null when it may run now (the attempt is then counted).
-     *
-     * @param  array<int, object{key: string, maxAttempts: int, decaySeconds: int}>  $limits
+     * @param  mixed  $job
+     * @param  callable  $next
+     * @return mixed
      */
-    private function secondsToWait(array $limits): DateTimeInterface|int|null
+    private function sendUnthrottled($job, $next, Throwable $e)
     {
-        foreach ($limits as $limit) {
-            if ($this->limiter->tooManyAttempts($limit->key, $limit->maxAttempts)) {
-                return $this->releaseAfter ?: $this->getTimeUntilNextRetry($limit->key);
-            }
-        }
+        Log::warning('[ops-notify] Rate limiter unavailable, sending without throttling: '.$e->getMessage());
 
-        foreach ($limits as $limit) {
-            $this->limiter->hit($limit->key, $limit->decaySeconds);
-        }
-
-        return null;
+        return $next($job);
     }
 }
