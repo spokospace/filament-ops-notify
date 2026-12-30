@@ -154,7 +154,9 @@ The facade is aliased automatically and proxies `OpsNotifier`:
 |---|---|
 | `OpsNotify::send(OpsMessage)` | Same as `$message->send()`: queues, never throws |
 | `OpsNotify::sendNow(OpsMessage)` | Same as `$message->sendNow()` |
-| `OpsNotify::destinationFor(OpsMessage)` | The channel and topic the message would go to, or `null` when it would not be sent |
+| `OpsNotify::sendAll(OpsMessage)` | `send()`, returning the log row of every channel the message was queued for ([several channels](routing-and-topics.md#sending-an-event-to-several-channels)) |
+| `OpsNotify::destinationFor(OpsMessage)` | The channel and topic the message would go to (the first, when its rule lists several channels), or `null` when it would not be sent |
+| `OpsNotify::destinationsFor(OpsMessage)` | Every channel and topic the message would go to; empty when it would not be sent |
 | `OpsNotify::channels()` | The `ChannelManager`, for example to register a [driver](drivers.md) |
 
 ## Delivery

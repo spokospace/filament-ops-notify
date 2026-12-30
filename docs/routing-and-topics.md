@@ -48,7 +48,7 @@ count, e.g. `inquiry.created (12)`. Messages held back during a burst are not co
   no topic. It goes to the default topic, unless the message sets its own with `->topic()`.
 - **Struck through**, `debug.dump (4, Disabled)`: a disabled rule drops the event.
 
-A tag also names the channel a config rule sends to (`→ second`). The tags follow the rules and
+A tag also names the channels a rule sends to (`→ second`). The tags follow the rules and
 topics as you edit them, before you save. They show the 30 most frequent events and, past those, up
 to 30 more among the 200 most frequent that the saved rules leave amber or struck through, so a
 rare event with no topic still shows up.
@@ -80,8 +80,7 @@ on/off switch, and the first matching rule wins:
 | `debug.*` | – | ❌ (not sent) |
 
 Events that no rule matches go to the default topic, or to *General* when there is none. A message
-can override its rule with `->topic()` or `->channel()`. A rule can also send events to another
-channel with `channel` (config only, see [A second Telegram channel](settings.md#a-second-telegram-channel)).
+can override its rule with `->topic()` or `->channel()`.
 
 The same rules in `config/ops-notify.php`:
 
@@ -91,6 +90,49 @@ The same rules in `config/ops-notify.php`:
     'debug.*' => ['enabled' => false],
 ],
 ```
+
+### Sending an event to several channels
+
+A rule can name the channels its events go to, by their names in `ops-notify.channels`
+(see [A second Telegram channel](settings.md#a-second-telegram-channel) and [Drivers](drivers.md)):
+
+```php
+'events' => [
+    'error.*' => ['channels' => ['telegram', 'telegram_errors'], 'topic' => '2'],
+    'build.*' => ['channel' => 'telegram_errors'],   // one channel; the older form
+],
+```
+
+Once more than one channel is defined, each rule in **Settings → Event routing** also has a
+**Channels** field. Leave it empty to use the default channel.
+
+Which channels a message goes to, first match first:
+
+1. `->channel('name')` on the message: that channel alone.
+2. The rule's `channels` list: every listed channel, each once. It wins over `channel` in the same
+   rule.
+3. The rule's `channel`.
+4. The default channel (`default_channel`). An empty `channels` list counts as not set, so it ends
+   up here too; only `enabled => false` silences an event.
+
+With a `channels` list:
+
+- **Each channel is a separate delivery**, with its own row in the history and its own queued job,
+  rate limit, retries and burst guard. A channel that fails does not hold up the others, and
+  **Resend** on a failed row sends to that row's channel and topic only.
+- **The topic goes to Telegram channels only**: the rule's `topic`, or the message's `->topic()`,
+  applies to every listed channel with the Telegram driver. Other drivers get no topic.
+- **A listed channel that cannot be used is skipped**: one that is not defined, whose driver is not
+  registered, or that reports it is not configured (Telegram: no bot token or chat id). Each skip
+  writes a warning to the app log and no row to the history. When every listed channel is skipped,
+  the message is not sent.
+- `send()` and `sendNow()` return the first channel's log row, and `destinationFor()` the first
+  destination. `OpsNotify::sendAll()` and `OpsNotify::destinationsFor()` give all of them.
+  `sendNow()` tries every channel and then throws the first failure, if there was one.
+
+A rule's `channels` are the package's own channels. `forward_notifications.channels` is a
+different setting: it names the **Laravel** notification channels (`mail`, `database`, …) whose
+notifications are [forwarded](#forwarding-other-laravel-notifications).
 
 ## Forwarding Filament notifications
 

@@ -51,11 +51,19 @@ return [
 
     /*
     | [panel] Per-event routing. Keys are patterns matched with Str::is(), first match wins.
-    | Options: enabled (bool), channel (name from `channels`), topic (driver sub-target;
-    | Telegram: forum topic id). Events that match nothing use the default channel and topic.
+    | Options: enabled (bool), channels (list of names from `channels` above), channel (one such
+    | name), topic (driver sub-target; Telegram: forum topic id). Events that match nothing use
+    | the default channel and topic.
+    |
+    | `channels` sends the event to every listed channel, each as its own delivery with its own
+    | log row, so one failing channel does not hold up the others. It wins over `channel`; an
+    | empty list counts as not set. A listed channel that is not defined or not configured is
+    | skipped with a warning in the app log. The topic goes to the Telegram channels only.
+    | (Not `forward_notifications.channels` below, which names Laravel's notification channels.)
     */
     'events' => [
         // 'inquiry.*' => ['topic' => env('OPS_NOTIFY_TOPIC_INQUIRIES')],
+        // 'error.*' => ['channels' => ['telegram', 'telegram_errors']],
         // 'noisy.event' => ['enabled' => false],
     ],
 
