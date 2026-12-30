@@ -2,14 +2,18 @@
 
 use Filament\Facades\Filament;
 use Filament\Notifications\Notification;
+use Illuminate\Cache\RateLimiter as CacheRateLimiter;
 use Illuminate\Http\Client\Factory;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Facades\RateLimiter;
 use Livewire\Livewire;
 use Spokospace\OpsNotify\ChannelManager;
 use Spokospace\OpsNotify\Enums\DeliveryStatus;
+use Spokospace\OpsNotify\Exceptions\ChannelException;
 use Spokospace\OpsNotify\Filament\Pages\OpsNotifyInvitesPage;
 use Spokospace\OpsNotify\Filament\Pages\OpsNotifyPage;
 use Spokospace\OpsNotify\Jobs\SendOpsMessage;
@@ -17,6 +21,7 @@ use Spokospace\OpsNotify\Models\OpsNotifySetting;
 use Spokospace\OpsNotify\OpsMessage;
 use Spokospace\OpsNotify\OpsNotifier;
 use Spokospace\OpsNotify\Settings\SettingsStore;
+use Spokospace\OpsNotify\Support\Destination;
 use Spokospace\OpsNotify\Tests\Fixtures\BrokenCacheStore;
 
 beforeEach(function () {
@@ -80,6 +85,60 @@ it('queues and logs a message on a database queue while the cache is down', func
     Queue::assertPushed(SendOpsMessage::class, 12);
     // Routed by the rule saved in the panel.
     Queue::assertPushed(SendOpsMessage::class, fn (SendOpsMessage $job): bool => $job->destination->topic === '7');
+});
+
+/**
+ * A queue worker started during the outage: Laravel's rate limiter (a singleton built at boot)
+ * sits on the broken store, with the package's limiter registered as the provider does.
+ */
+function rateLimiterGoesDown(): void
+{
+    app()->instance(CacheRateLimiter::class, new CacheRateLimiter(Cache::store('broken')));
+    RateLimiter::clearResolvedInstance(CacheRateLimiter::class);
+    RateLimiter::for(SendOpsMessage::RATE_LIMITER, fn (SendOpsMessage $job) => SendOpsMessage::limits($job));
+}
+
+/** Runs the job as a worker would: through its middleware, then handle(). */
+function workQueuedMessage(SendOpsMessage $job): void
+{
+    $job->middleware()[0]->handle($job, fn (SendOpsMessage $job) => $job->handle(app(OpsNotifier::class)));
+}
+
+it('delivers a queued message without throttling while the rate limiter\'s cache is down', function () {
+    config(['queue.default' => 'database']);
+    Queue::fake();
+    cacheGoesDown();
+    rateLimiterGoesDown();
+    Log::spy();
+
+    // More than rate_limit.per_second allows: nothing can be counted, so nothing waits.
+    foreach (range(1, 3) as $i) {
+        $log = OpsMessage::make('redis.down')->title('Redis is down')->field('Attempt', (string) $i)->send();
+        $job = (new SendOpsMessage(OpsMessage::make('redis.down')->title('Redis is down'), new Destination('telegram', '7'), $log))
+            ->withFakeQueueInteractions();
+
+        workQueuedMessage($job);
+
+        $job->assertNotReleased()->assertNotFailed();
+        expect($log->fresh()->status)->toBe(DeliveryStatus::Sent);
+    }
+
+    Http::assertSentCount(3);
+    Log::shouldHaveReceived('warning')
+        ->withArgs(fn (string $line): bool => $line === '[ops-notify] Rate limiter unavailable, sending without throttling: '.BrokenCacheStore::ERROR)
+        ->times(3);
+});
+
+it('lets a failed delivery through to the queue while the rate limiter\'s cache is down', function () {
+    cacheGoesDown();
+    rateLimiterGoesDown();
+    Http::swap(new Factory);
+    Http::fake(['*/sendMessage' => Http::response(['ok' => false, 'description' => 'Bad Gateway'], 502)]);
+
+    // Only the limiter fails open: the job's own error still reaches the queue, to be retried.
+    $job = (new SendOpsMessage(OpsMessage::make('redis.down'), new Destination('telegram', null)))->withFakeQueueInteractions();
+
+    expect(fn () => workQueuedMessage($job))->toThrow(ChannelException::class, 'Telegram API 502');
 });
 
 it('renders the Ops Notify page while the cache is down, with the error on the connection line', function () {
