@@ -115,6 +115,8 @@ return [
         'routing' => 'Notikumu maršrutēšana',
         'routing_description' => 'Katram ziņojumam ir notikuma nosaukums, piemēram, inquiry.created. Noteikums sūta atbilstošos notikumus uz tēmu; * atbilst jebkam, tāpēc inquiry.* notver katru pieprasījuma notikumu. Noteikumi tiek pārbaudīti no augšas, un tiek izmantota pirmā atbilstība. Notikumi bez atbilstības nonāk noklusējuma tēmā.',
         'pattern' => 'Šablons',
+        'rule_channels' => 'Kanāli',
+        'rule_channels_default' => 'Noklusējuma (:channel)',
         'seen_recent' => 'Pēdējo :count dienu notikumi un to ziņojumu skaits.|Pēdējās :count dienas notikumi un to ziņojumu skaits.|Pēdējo :count dienu notikumi un to ziņojumu skaits.',
         'seen_click' => 'Noklikšķiniet uz notikuma, lai tam pievienotu maršrutēšanas noteikumu.',
         'seen_rule_added' => 'Noteikums :pattern pievienots: izvēlieties tēmu un saglabājiet iestatījumus.',

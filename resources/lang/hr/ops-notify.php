@@ -115,6 +115,8 @@ return [
         'routing' => 'Usmjeravanje događaja',
         'routing_description' => 'Svaka poruka ima naziv događaja, npr. inquiry.created. Pravilo šalje odgovarajuće događaje u temu; * odgovara bilo čemu, pa inquiry.* hvata svaki događaj upita. Pravila se provjeravaju odozgo i vrijedi prvo podudaranje. Događaji bez podudaranja idu u zadanu temu.',
         'pattern' => 'Uzorak',
+        'rule_channels' => 'Kanali',
+        'rule_channels_default' => 'Zadano (:channel)',
         'seen_recent' => 'Događaji iz posljednjeg :count dana s brojem poruka.|Događaji iz posljednja :count dana s brojem poruka.|Događaji iz posljednjih :count dana s brojem poruka.',
         'seen_click' => 'Kliknite događaj da biste za njega dodali pravilo usmjeravanja.',
         'seen_rule_added' => 'Pravilo :pattern dodano: odaberite temu i spremite postavke.',

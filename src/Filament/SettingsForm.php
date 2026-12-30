@@ -6,6 +6,7 @@ use Closure;
 use Filament\Actions\Action;
 use Filament\Forms\Components\CheckboxList;
 use Filament\Forms\Components\Field;
+use Filament\Forms\Components\Hidden;
 use Filament\Forms\Components\Repeater;
 use Filament\Forms\Components\Select;
 use Filament\Forms\Components\TextInput;
@@ -54,9 +55,11 @@ class SettingsForm
         $saved = $this->store->formValues();
         $seenEvents = SeenEvents::counts();
         $eventsLocked = $this->store->isLocked('events');
-        // The saved rules, or the config's when they are locked there (a config rule may also set
-        // a channel, which the form has no field for).
+        // The saved rules, or the config's when they are locked there.
         $savedRules = (array) ($saved['events'] ?? []);
+        $channelNames = app(OpsNotifier::class)->channels()->names();
+        // With one channel there is nothing to pick: the rows only carry what a rule already names.
+        $pickChannels = count($channelNames) > 1;
         $listedEvents = self::listedSeenEvents($seenEvents, $savedRules);
         $patterns = SeenEvents::patterns(SeenEvents::suggested($seenEvents));
 
@@ -64,6 +67,7 @@ class SettingsForm
         $describeTopic = fn (array $row): string => trim(($row['name'] ?? '').' #'.($row['id'] ?? ''));
         $describeRule = fn (array $row, array $topics): string => ($row['pattern'] ?? '')
             .(filled($row['topic'] ?? null) ? ' → '.($topics[$row['topic']] ?? '#'.$row['topic']) : '')
+            .(($channels = RoutingRules::listedChannels(['channels' => $row['channels'] ?? []])) === [] ? '' : ' ['.implode(', ', $channels).']')
             .(($row['enabled'] ?? true) ? '' : ' ('.Trans::get('page.disabled').')');
         $describeForward = fn (array $row): string => ($row['title'] ?? '')
             .(($row['forward'] ?? true) ? ' → '.($row['event'] ?? '') : ' ('.Trans::get('page.disabled').')');
@@ -155,18 +159,23 @@ class SettingsForm
                     $this->locked(
                         $this->compact(Repeater::make('events'), 'pattern', $describeRule, openUntil: 'topic')
                             ->hiddenLabel()
-                            ->schema(array_map($this->refreshesRouting(...), [
-                                TextInput::make('pattern')
-                                    ->label(Trans::get('settings.pattern'))
-                                    ->required()
-                                    ->placeholder('inquiry.*')
-                                    ->datalist($patterns)
-                                    ->distinct()
-                                    ->live(onBlur: true),
-                                $this->topicSelect('topic', '../../telegram_topics')->label(Trans::get('settings.topic'))->live(),
-                                Toggle::make('enabled')->label(Trans::get('page.enabled'))->default(true)->inline(false)->live(),
-                            ]))
-                            ->columns(3)
+                            ->schema([
+                                ...array_map($this->refreshesRouting(...), [
+                                    TextInput::make('pattern')
+                                        ->label(Trans::get('settings.pattern'))
+                                        ->required()
+                                        ->placeholder('inquiry.*')
+                                        ->datalist($patterns)
+                                        ->distinct()
+                                        ->live(onBlur: true),
+                                    $this->topicSelect('topic', '../../telegram_topics')->label(Trans::get('settings.topic'))->live(),
+                                    $pickChannels ? $this->channelSelect($channelNames)->live() : Hidden::make('channels'),
+                                    Toggle::make('enabled')->label(Trans::get('page.enabled'))->default(true)->inline(false)->live(),
+                                ]),
+                                // A rule's single `channel`, kept as it is (see toSettings()).
+                                Hidden::make('channel'),
+                            ])
+                            ->columns($pickChannels ? 4 : 3)
                             ->defaultItems(0)
                             ->addActionLabel(Trans::get('settings.add_rule')),
                         Trans::get('settings.routing_description'),
@@ -247,6 +256,8 @@ class SettingsForm
                 ->map(fn (array $rule, string $pattern): array => [
                     'pattern' => $pattern,
                     'topic' => $rule['topic'] ?? null,
+                    'channels' => RoutingRules::channels($rule),
+                    'channel' => RoutingRules::listedChannels($rule) === [] && filled($rule['channel'] ?? null) ? (string) $rule['channel'] : null,
                     // As routing reads it: a config rule's 'enabled' => 0 still sends.
                     'enabled' => RoutingRules::sends($rule),
                 ])->values()->all(),
@@ -275,10 +286,20 @@ class SettingsForm
         }
 
         if (array_key_exists('events', $data)) {
-            $data['events'] = self::keyed($data['events'] ?? null, 'pattern', fn (array $row): array => array_filter([
-                'topic' => filled($row['topic'] ?? null) ? (string) $row['topic'] : null,
-                'enabled' => (bool) ($row['enabled'] ?? true),
-            ], fn (mixed $value): bool => $value !== null));
+            $data['events'] = self::keyed($data['events'] ?? null, 'pattern', function (array $row): array {
+                $channels = RoutingRules::listedChannels(['channels' => $row['channels'] ?? []]);
+                // A rule that came with a single `channel` keeps it under that key for as long as
+                // the selection is still that one channel: a `channels` list is routed differently
+                // (see OpsNotifier::destinationsFor()), and saving the form must not change that.
+                $single = filled($row['channel'] ?? null) && $channels === [(string) $row['channel']];
+
+                return array_filter([
+                    'topic' => filled($row['topic'] ?? null) ? (string) $row['topic'] : null,
+                    'channel' => $single ? (string) $row['channel'] : null,
+                    'channels' => $single || $channels === [] ? null : $channels,
+                    'enabled' => (bool) ($row['enabled'] ?? true),
+                ], fn (mixed $value): bool => $value !== null);
+            });
         }
 
         if (array_key_exists('show_service', $data) || array_key_exists('show_hashtag', $data)) {
@@ -330,7 +351,7 @@ class SettingsForm
         foreach (array_slice(array_keys($counts), count($suggested)) as $event) {
             $rule = SeenEvents::ruleFor($rules, (string) $event);
 
-            if (SeenEvents::status($rule, (string) $event) !== SeenEventStatus::Routed || filled($rule['channel'] ?? null)) {
+            if (SeenEvents::status($rule, (string) $event) !== SeenEventStatus::Routed || RoutingRules::channels($rule) !== []) {
                 $listed[] = (string) $event;
             }
 
@@ -346,7 +367,7 @@ class SettingsForm
      * The listed events, one tag each with its count and what the rules do with it
      * (SeenEventStatus): grey when a rule gives it a topic (the tooltip names it), amber when the
      * rules give it none (the message's own topic or the default one applies), struck through
-     * when a disabled rule drops it. The tag names the state and the channel a rule sends to. It
+     * when a disabled rule drops it. The tag names the state and the channels a rule sends to. It
      * follows the rules as edited; a click adds a rule for the event (addRuleFor()).
      *
      * @param  list<string>  $events  listedSeenEvents()
@@ -367,7 +388,7 @@ class SettingsForm
                 ? '→ '.self::topicLabel($rule, $topics)
                 : null;
             $notes = array_filter([
-                filled($rule['channel'] ?? null) ? '→ '.$rule['channel'] : null,
+                ($channels = RoutingRules::channels($rule)) === [] ? null : '→ '.implode(', ', $channels),
                 $status->note(),
             ]);
             $label = (SeenEvents::isTruncated($event) ? $event.'…' : $event).' ('.implode(', ', [$counts[$event], ...$notes]).')';
@@ -519,6 +540,25 @@ class SettingsForm
                 }
 
                 return $options;
+            });
+    }
+
+    /**
+     * Picks the channels a rule sends to. Empty means the default channel. A channel the rule
+     * names that is no longer defined stays selectable, so opening the form does not drop it.
+     *
+     * @param  list<string>  $names  The defined channels.
+     */
+    private function channelSelect(array $names): Select
+    {
+        return Select::make('channels')
+            ->label(Trans::get('settings.rule_channels'))
+            ->multiple()
+            ->placeholder(Trans::get('settings.rule_channels_default', ['channel' => app(OpsNotifier::class)->channels()->defaultChannel()]))
+            ->options(function (mixed $state) use ($names): array {
+                $names = array_values(array_unique([...$names, ...RoutingRules::listedChannels(['channels' => $state])]));
+
+                return array_combine($names, $names);
             });
     }
 

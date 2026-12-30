@@ -115,6 +115,8 @@ return [
         'routing' => 'Instradamento degli eventi',
         'routing_description' => "Ogni messaggio ha un nome di evento, ad esempio inquiry.created. Una regola invia gli eventi corrispondenti a un argomento; * corrisponde a qualsiasi cosa, quindi inquiry.* cattura ogni evento di richiesta. Le regole vengono controllate dall'alto e vince la prima corrispondente. Gli eventi senza corrispondenza vanno all'argomento predefinito.",
         'pattern' => 'Schema',
+        'rule_channels' => 'Canali',
+        'rule_channels_default' => 'Predefinito (:channel)',
         'seen_recent' => 'Eventi dell’ultimo :count giorno, con il numero di messaggi.|Eventi degli ultimi :count giorni, con il numero di messaggi.',
         'seen_click' => 'Fai clic su un evento per aggiungere una regola di instradamento.',
         'seen_rule_added' => 'Regola :pattern aggiunta: scegli il suo argomento e salva le impostazioni.',

@@ -115,6 +115,8 @@ return [
         'routing' => 'Események irányítása',
         'routing_description' => 'Minden üzenetnek van eseményneve, például inquiry.created. Egy szabály az illeszkedő eseményeket egy témába küldi; a * bármire illeszkedik, így az inquiry.* minden ajánlatkérési eseményt elkap. A szabályokat felülről ellenőrizzük, az első találat érvényes. A találat nélküli események az alapértelmezett témába kerülnek.',
         'pattern' => 'Minta',
+        'rule_channels' => 'Csatornák',
+        'rule_channels_default' => 'Alapértelmezett (:channel)',
         'seen_recent' => 'Az elmúlt :count nap eseményei és üzeneteik száma.|Az elmúlt :count nap eseményei és üzeneteik száma.',
         'seen_click' => 'Kattints egy eseményre, hogy útválasztási szabályt adj hozzá.',
         'seen_rule_added' => 'A(z) :pattern szabály hozzáadva: válassz témát, és mentsd a beállításokat.',

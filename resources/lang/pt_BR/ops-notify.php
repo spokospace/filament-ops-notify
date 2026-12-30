@@ -115,6 +115,8 @@ return [
         'routing' => 'Roteamento de eventos',
         'routing_description' => 'Toda mensagem tem um nome de evento, como inquiry.created. Uma regra envia os eventos correspondentes a um tópico; * corresponde a qualquer coisa, então inquiry.* pega todos os eventos de consulta. As regras são verificadas de cima para baixo e vence a primeira correspondente. Eventos sem correspondência vão para o tópico padrão.',
         'pattern' => 'Padrão',
+        'rule_channels' => 'Canais',
+        'rule_channels_default' => 'Padrão (:channel)',
         'seen_recent' => 'Eventos do último :count dia, com o número de mensagens.|Eventos dos últimos :count dias, com o número de mensagens.',
         'seen_click' => 'Clique em um evento para adicionar uma regra de roteamento para ele.',
         'seen_rule_added' => 'Regra :pattern adicionada: escolha o tópico e salve as configurações.',
