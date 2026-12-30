@@ -13,17 +13,42 @@ use Filament\Schemas\SchemasServiceProvider;
 use Filament\Support\SupportServiceProvider;
 use Filament\Tables\TablesServiceProvider;
 use Filament\Widgets\WidgetsServiceProvider;
+use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Http;
 use Livewire\LivewireServiceProvider;
 use Orchestra\Testbench\TestCase as Orchestra;
 use RyanChandler\BladeCaptureDirective\BladeCaptureDirectiveServiceProvider;
 use Spokospace\OpsNotify\OpsNotifyServiceProvider;
+use Spokospace\OpsNotify\Tests\Fixtures\GuardedHttpFactory;
 use Spokospace\OpsNotify\Tests\Fixtures\TestPanelProvider;
 use Spokospace\OpsNotify\Tests\Fixtures\User;
 
 abstract class TestCase extends Orchestra
 {
     use RefreshDatabase;
+
+    private GuardedHttpFactory $http;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        // No test may reach the network: an unfaked request throws, and is also reported in tearDown().
+        $this->http = new GuardedHttpFactory($this->app->make(Dispatcher::class));
+        $this->http->preventStrayRequests();
+        Http::swap($this->http);
+    }
+
+    protected function tearDown(): void
+    {
+        $stray = $this->http->stray;
+
+        parent::tearDown();
+
+        // Checked here, not left to the exception: the package contains delivery failures by design.
+        $this->assertSame([], $stray, 'The test made HTTP requests without a matching Http::fake().');
+    }
 
     protected function getPackageProviders($app): array
     {

@@ -96,6 +96,7 @@ it('marks the row failed on a misconfigured channel instead of leaving it queued
 });
 
 it('shows a misconfiguration on the page instead of a server error', function () {
+    fakeBotRights();
     Http::fake(['*/getMe' => Http::response(['ok' => true, 'result' => ['username' => 'bot']])]);
     config(['ops-notify.events' => ['ops.test' => ['channel' => 'slack']]]);
     Filament::setCurrentPanel('admin');
@@ -135,6 +136,7 @@ it('does not change the bot update filter when discovering chats', function () {
 });
 
 it('marks the original row resent so it cannot be resent twice', function () {
+    fakeBotRights();
     Http::fakeSequence('*/sendMessage')
         ->push(['ok' => false, 'description' => 'Bad Gateway'], 502)
         ->push(['ok' => true, 'result' => ['message_id' => 9]]);
@@ -156,6 +158,7 @@ it('marks the original row resent so it cannot be resent twice', function () {
 });
 
 it('does not mark a row resent when the burst guard holds the resend back', function () {
+    fakeBotRights();
     config(['queue.default' => 'database', 'ops-notify.burst' => ['max_per_event' => 1, 'window_minutes' => 5]]);
     Queue::fake();
     Http::fake(['*/getMe' => Http::response(['ok' => true, 'result' => ['username' => 'bot']])]);
@@ -212,6 +215,7 @@ it('sends the message instead of a 500 when the dedupe cache is down', function 
 });
 
 it('keeps the other channels when the ops channel cannot reach the cache', function () {
+    Http::fake(['*/sendMessage' => Http::response(['ok' => true, 'result' => ['message_id' => 1]])]);
     RecordingChannel::$count = 0;
     // Every cache write fails, so the ops channel's dedupe check throws.
     Cache::partialMock()

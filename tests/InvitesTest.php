@@ -166,6 +166,7 @@ it('knows when a link has expired', function () {
 });
 
 it('is for people who may manage, linked from the main page', function () {
+    fakeBotRights();
     Livewire::test(OpsNotifyPage::class)->assertActionVisible('invites');
 
     OpsNotifyPlugin::get()->authorizeManagement(fn (): bool => false);
