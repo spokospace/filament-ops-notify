@@ -2,7 +2,6 @@
 
 use Filament\Facades\Filament;
 use Filament\Notifications\Notification;
-use Illuminate\Http\Client\Factory;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
 use Livewire\Livewire;
@@ -116,7 +115,7 @@ it('revokes a link from before the chat was stored in the configured chat', func
 
 it('explains that a link belongs to the old chat when Telegram refuses to revoke it there', function () {
     // The first matching fake wins, so drop beforeEach's successful revoke before faking a refusal.
-    Http::swap(new Factory);
+    $this->resetHttpFakes();
     Http::fake(['*/revokeChatInviteLink' => Http::response(['ok' => false, 'description' => 'Bad Request: chat not found'], 400)]);
     $invite = OpsNotifyInvite::query()->create(['channel' => 'telegram', 'chat_id' => '-1001', 'name' => 'Anna', 'invite_link' => 'https://t.me/+AbCdEf123', 'expires_at' => now()->addDay()]);
     moveToAnotherChat();
@@ -133,7 +132,7 @@ it('explains that a link belongs to the old chat when Telegram refuses to revoke
 
 it('shows a timeout as it is, even for a link from another chat', function () {
     // The first matching fake wins, so drop beforeEach's successful revoke before faking a failure.
-    Http::swap(new Factory);
+    $this->resetHttpFakes();
     Http::fake(['*/revokeChatInviteLink' => Http::response(['ok' => false, 'description' => 'Internal Server Error'], 500)]);
     $invite = OpsNotifyInvite::query()->create(['channel' => 'telegram', 'chat_id' => '-1001', 'name' => 'Anna', 'invite_link' => 'https://t.me/+AbCdEf123', 'expires_at' => now()->addDay()]);
     moveToAnotherChat();
@@ -166,6 +165,7 @@ it('knows when a link has expired', function () {
 });
 
 it('is for people who may manage, linked from the main page', function () {
+    fakeBotRights();
     Livewire::test(OpsNotifyPage::class)->assertActionVisible('invites');
 
     OpsNotifyPlugin::get()->authorizeManagement(fn (): bool => false);

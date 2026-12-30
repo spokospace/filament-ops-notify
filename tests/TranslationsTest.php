@@ -60,6 +60,7 @@ it('keeps every placeholder of the English string', function (string $locale) {
 })->with(fn () => locales());
 
 it('renders the page in the app locale', function () {
+    fakeBotRights();
     app()->setLocale('pl');
     Filament::setCurrentPanel('admin');
     $this->actingAs($this->admin());

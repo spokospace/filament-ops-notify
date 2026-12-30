@@ -18,6 +18,7 @@ beforeEach(function () {
 });
 
 it('shows status and the log of sent messages', function () {
+    fakeBotRights();
     Http::fake([
         '*/getMe' => Http::response(['ok' => true, 'result' => ['username' => 'polo_ops_bot']]),
         '*/sendMessage' => Http::response(['ok' => true, 'result' => ['message_id' => 1]]),
@@ -32,6 +33,7 @@ it('shows status and the log of sent messages', function () {
 });
 
 it('sends a test message from the header action', function () {
+    fakeBotRights();
     Http::fake([
         '*/getMe' => Http::response(['ok' => true, 'result' => ['username' => 'bot']]),
         '*/sendMessage' => Http::response(['ok' => true, 'result' => ['message_id' => 1]]),
@@ -47,6 +49,7 @@ it('sends a test message from the header action', function () {
 });
 
 it('reports a telegram error instead of failing', function () {
+    fakeBotRights();
     Http::fake([
         '*/getMe' => Http::response(['ok' => false, 'description' => 'Unauthorized'], 401),
         '*/sendMessage' => Http::response(['ok' => false, 'description' => 'Unauthorized'], 401),
@@ -59,6 +62,7 @@ it('reports a telegram error instead of failing', function () {
 });
 
 it('resends a failed message', function () {
+    fakeBotRights();
     Http::fakeSequence('*/sendMessage')
         ->push(['ok' => false, 'description' => 'Bad Gateway'], 502)
         ->push(['ok' => true, 'result' => ['message_id' => 9]]);

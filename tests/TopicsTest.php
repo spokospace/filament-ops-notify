@@ -90,6 +90,7 @@ describe('settings slide-over', function () {
     });
 
     it('creates a topic in telegram and adds it to the list', function () {
+        fakeBotRights();
         Livewire::test(OpsNotifyPage::class)
             ->mountAction('settings')
             ->callAction(TestAction::make('createTopic')->schemaComponent('topics', 'mountedActionSchema0'), data: ['name' => 'Komentarze'])
@@ -123,6 +124,7 @@ describe('settings slide-over', function () {
     });
 
     it('collapses saved lists and summarises them in the section header', function () {
+        fakeBotRights();
         app(SettingsStore::class)->save([
             'telegram_topics' => [['id' => '3', 'name' => 'Zapytania'], ['id' => '2', 'name' => 'Błędy']],
             'events' => ['inquiry.*' => ['topic' => '3'], 'build.*' => ['enabled' => false]],
@@ -139,6 +141,7 @@ describe('settings slide-over', function () {
     });
 
     it('collapses each saved row to a one-line label', function () {
+        fakeBotRights();
         app(SettingsStore::class)->save([
             'telegram_topics' => [['id' => '3', 'name' => 'Zapytania']],
             'events' => ['inquiry.*' => ['topic' => '3'], 'build.*' => ['enabled' => false]],
@@ -163,6 +166,7 @@ describe('settings slide-over', function () {
     });
 
     it('keeps a new, empty row open for editing', function () {
+        fakeBotRights();
         Livewire::test(OpsNotifyPage::class)
             ->mountAction('settings')
             ->fillForm(['events' => [['pattern' => null, 'topic' => null, 'enabled' => true]]], 'mountedActionSchema0')
@@ -174,6 +178,7 @@ describe('settings slide-over', function () {
     });
 
     it('imports topics the bot has seen', function () {
+        fakeBotRights();
         Livewire::test(OpsNotifyPage::class)
             ->mountAction('settings')
             ->callAction(TestAction::make('importTopics')->schemaComponent('topics', 'mountedActionSchema0'))
