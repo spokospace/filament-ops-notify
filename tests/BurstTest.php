@@ -335,6 +335,75 @@ it('reports a window once, even when it got two digests', function () {
     Queue::assertPushed(SendOpsMessage::class, 1);
 });
 
+it('still reports the held count when the worker that held the digest lock was killed', function () {
+    $this->travelTo(Carbon::parse('2026-11-27 12:00:00'));
+    burst(4); // 2 held
+    $digest = Queue::pushed(SendBurstDigest::class)->sole();
+    $guard = app(BurstGuard::class);
+    Queue::fake();
+    $this->travel(5)->minutes();
+
+    // The first attempt took the lock and its worker was killed (out of memory, SIGKILL on a
+    // deploy): nothing was reported, and the lock stays until it expires.
+    $guard->digestLock($digest->key, $digest->windowStartedAt)->get();
+
+    // The queue hands the job out again after retry_after, long before that.
+    $this->travel(90)->seconds();
+    $redelivered = (clone $digest)->withFakeQueueInteractions();
+    $redelivered->handle(app(OpsNotifier::class), $guard);
+
+    $redelivered->assertReleased(SendBurstDigest::LOCK_RETRY_SECONDS)->assertNotFailed();
+    Queue::assertNothingPushed();
+    expect($guard->heldCount($digest->key, $digest->windowStartedAt))->toBe(2);
+
+    // The lock has expired: the count is reported, once.
+    $this->travel(BurstGuard::DIGEST_LOCK_SECONDS - 90 + 1)->seconds();
+    $retried = (clone $digest)->withFakeQueueInteractions();
+    $retried->handle(app(OpsNotifier::class), $guard);
+    (clone $digest)->withFakeQueueInteractions()->handle(app(OpsNotifier::class), $guard);
+
+    $retried->assertNotReleased()->assertNotFailed();
+    Queue::assertPushed(SendOpsMessage::class, 1);
+    expect($guard->heldCount($digest->key, $digest->windowStartedAt))->toBe(0)
+        ->and(OpsNotifyLog::query()->latest('id')->firstOrFail()->title)->toContain('2 more');
+});
+
+it('waits for a busy digest lock within its tries, however soon the job came back', function () {
+    $job = new SendBurstDigest('error.thrown', new Destination('telegram', null), Level::Error, now()->getTimestamp());
+
+    // The owner's own killed attempt, the waits, and the run that reports once the lock expired.
+    $waits = (int) ceil(BurstGuard::DIGEST_LOCK_SECONDS / SendBurstDigest::LOCK_RETRY_SECONDS);
+
+    expect($job->tries)->toBeGreaterThanOrEqual(1 + $waits + 1 + $job->maxExceptions)
+        // Counted from the dispatch, it would fail a digest that a backed-up worker runs late.
+        ->and(method_exists($job, 'retryUntil'))->toBeFalse();
+});
+
+it('leaves a second digest of a window without failing it, once the first has reported', function () {
+    burst(4); // 2 held
+    $digest = Queue::pushed(SendBurstDigest::class)->sole();
+    $guard = app(BurstGuard::class);
+    Queue::fake();
+
+    // The first digest is at work: its twin cannot tell it from a dead one yet, and looks again.
+    $lock = $guard->digestLock($digest->key, $digest->windowStartedAt);
+    $lock->get();
+    $twin = (clone $digest)->withFakeQueueInteractions();
+    $twin->handle(app(OpsNotifier::class), $guard);
+    $twin->assertReleased(SendBurstDigest::LOCK_RETRY_SECONDS);
+    Queue::assertNothingPushed();
+
+    // The first one queues the digest and clears the count, still holding the lock.
+    app(OpsNotifier::class)->queue(OpsMessage::make($digest->event)->title('2 more'), $digest->destination, digest: true);
+    $guard->clearHeld($digest->key, $digest->windowStartedAt);
+
+    $twin = (clone $digest)->withFakeQueueInteractions();
+    $twin->handle(app(OpsNotifier::class), $guard);
+
+    $twin->assertNotReleased()->assertNotFailed();
+    Queue::assertPushed(SendOpsMessage::class, 1);
+});
+
 it('sends a message whose digest took until the end of the window to queue, instead of holding it', function () {
     $this->travelTo(Carbon::parse('2026-11-27 12:00:00'));
     burst(2);

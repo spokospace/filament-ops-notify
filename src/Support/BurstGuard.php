@@ -27,6 +27,13 @@ final class BurstGuard
      */
     private const END_MARGIN = 2;
 
+    /**
+     * Seconds a digest may hold its window's lock. A worker killed while holding it (out of
+     * memory, SIGKILL on deploy) frees it only this way, so SendBurstDigest waits this long for
+     * a busy lock before giving up.
+     */
+    public const DIGEST_LOCK_SECONDS = 300;
+
     public function enabled(): bool
     {
         return $this->limit() > 0 && $this->windowMinutes() > 0;
@@ -150,10 +157,13 @@ final class BurstGuard
      * One digest of a window at a time. A window can get two (a claim that expired while its
      * digest was being queued; a queue that delivers a job twice): they must not both report the
      * count. Long enough for a slow titles query on a big log table.
+     *
+     * A digest that finds the lock busy must not take that as "reported": the owner may be dead
+     * (see DIGEST_LOCK_SECONDS). It checks the held count instead, see SendBurstDigest::handle().
      */
     public function digestLock(string $event, int $windowStartedAt): Lock
     {
-        return Cache::lock(self::claimKey($event, $windowStartedAt).':lock', 300);
+        return Cache::lock(self::claimKey($event, $windowStartedAt).':lock', self::DIGEST_LOCK_SECONDS);
     }
 
     /**
