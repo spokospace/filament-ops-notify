@@ -28,26 +28,43 @@ abstract class TestCase extends Orchestra
 {
     use RefreshDatabase;
 
-    private GuardedHttpFactory $http;
+    /** @var list<GuardedHttpFactory> */
+    private array $http = [];
 
     protected function setUp(): void
     {
         parent::setUp();
 
-        // No test may reach the network: an unfaked request throws, and is also reported in tearDown().
-        $this->http = new GuardedHttpFactory($this->app->make(Dispatcher::class));
-        $this->http->preventStrayRequests();
-        Http::swap($this->http);
+        $this->resetHttpFakes();
     }
 
     protected function tearDown(): void
     {
-        $stray = $this->http->stray;
-
         parent::tearDown();
 
         // Checked here, not left to the exception: the package contains delivery failures by design.
-        $this->assertSame([], $stray, 'The test made HTTP requests without a matching Http::fake().');
+        // Read after the parent teardown, so requests made by its callbacks are counted too.
+        $this->assertSame([], $this->stray(), 'The test made HTTP requests without a matching Http::fake().');
+    }
+
+    /**
+     * Installs a fresh HTTP client with no fakes. No test may reach the network: an unfaked request
+     * throws, and is also reported in tearDown(). Tests that need to drop earlier fakes call this
+     * instead of swapping in a plain Factory, which would switch the guard off.
+     */
+    public function resetHttpFakes(): void
+    {
+        $http = new GuardedHttpFactory($this->app->make(Dispatcher::class));
+        $http->preventStrayRequests();
+        Http::swap($http);
+
+        $this->http[] = $http;
+    }
+
+    /** @return list<string> Every unfaked request of this test, across all clients it installed. */
+    private function stray(): array
+    {
+        return array_merge(...array_map(fn (GuardedHttpFactory $http): array => $http->stray, $this->http));
     }
 
     protected function getPackageProviders($app): array
