@@ -32,6 +32,7 @@ use Spokospace\OpsNotify\Models\OpsNotifyLog;
 use Spokospace\OpsNotify\OpsMessage;
 use Spokospace\OpsNotify\OpsNotifier;
 use Spokospace\OpsNotify\Settings\SettingsStore;
+use Spokospace\OpsNotify\Support\Destination;
 use Spokospace\OpsNotify\Support\QueueStatus;
 use Spokospace\OpsNotify\Support\Trans;
 use Throwable;
@@ -241,6 +242,11 @@ class OpsNotifyPage extends Page implements HasTable
             ->filters([
                 SelectFilter::make('status')->label(Trans::get('table.status'))->options(DeliveryStatus::class),
                 SelectFilter::make('level')->label(Trans::get('table.level'))->options(Level::class),
+                // Only worth a filter once an event can go to more than one channel.
+                SelectFilter::make('channel')
+                    ->label(Trans::get('page.channel'))
+                    ->options(fn (): array => array_combine($names = app(OpsNotifier::class)->channels()->names(), $names))
+                    ->visible(fn (): bool => count(app(OpsNotifier::class)->channels()->names()) > 1),
             ])
             ->recordActions([
                 Action::make('resend')
@@ -249,10 +255,12 @@ class OpsNotifyPage extends Page implements HasTable
                     ->icon(Heroicon::OutlinedArrowPath)
                     ->visible(fn (OpsNotifyLog $record): bool => $record->status === DeliveryStatus::Failed)
                     ->action(function (OpsNotifyLog $record): void {
-                        // Same path as real messages: through the queue unless it is sync.
+                        // Same path as real messages: through the queue unless it is sync. Only to
+                        // the row's own channel and topic: the event's other channels got their
+                        // own rows, and routing the message again would send to all of them.
                         $sent = app(QueueStatus::class)->isSync()
-                            ? $this->deliverNow($record->toMessage(), $resent)
-                            : $this->queue($record->toMessage(), $resent);
+                            ? $this->deliverNow($record->toMessage(), $resent, $record->destination())
+                            : $this->queue($record->toMessage(), $resent, $record->destination());
 
                         if (! $sent) {
                             return;
@@ -269,11 +277,17 @@ class OpsNotifyPage extends Page implements HasTable
             ->emptyStateHeading(Trans::get('table.empty'));
     }
 
-    /** Sends right away and shows the outcome as a Filament notification; never throws. */
-    private function deliverNow(OpsMessage $message, ?OpsNotifyLog &$log = null): bool
+    /**
+     * Sends right away and shows the outcome as a Filament notification; never throws.
+     *
+     * @param  Destination|null  $only  Send there instead of where the routing rules say.
+     */
+    private function deliverNow(OpsMessage $message, ?OpsNotifyLog &$log = null, ?Destination $only = null): bool
     {
         try {
-            $log = app(OpsNotifier::class)->sendNow($message);
+            $log = $only === null
+                ? app(OpsNotifier::class)->sendNow($message)
+                : app(OpsNotifier::class)->sendNowTo($message, $only);
         } catch (MessageSkipped $e) {
             Notification::make()->warning()->title(Trans::get('actions.not_sent'))->body($e->getMessage())->send();
 
@@ -289,19 +303,23 @@ class OpsNotifyPage extends Page implements HasTable
         return true;
     }
 
-    /** Queues the message like any real one, so the worker is tested too; never throws. */
-    private function queue(OpsMessage $message, ?OpsNotifyLog &$log = null): bool
+    /**
+     * Queues the message like any real one, so the worker is tested too; never throws.
+     *
+     * @param  Destination|null  $only  Send there instead of where the routing rules say.
+     */
+    private function queue(OpsMessage $message, ?OpsNotifyLog &$log = null, ?Destination $only = null): bool
     {
         $notifier = app(OpsNotifier::class);
 
-        if ($notifier->destinationFor($message) === null) {
+        if ($only === null ? $notifier->destinationFor($message) === null : ! $notifier->accepts($message)) {
             Notification::make()->warning()->title(Trans::get('actions.not_sent'))->body(MessageSkipped::for($message->event)->getMessage())->send();
 
             return false;
         }
 
         // send() logs and swallows its own errors; the row it returns shows where the message is.
-        $log = $notifier->send($message);
+        $log = $only === null ? $notifier->send($message) : $notifier->sendTo($message, $only);
 
         // No row means nothing was queued (a DB or dispatch error send() swallowed). Say so and
         // return false, so the caller keeps the original row Failed with its Resend button.

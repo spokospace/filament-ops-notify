@@ -6,6 +6,7 @@ use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
+use Spokospace\OpsNotify\ChannelManager;
 use Spokospace\OpsNotify\Enums\DeliveryStatus;
 use Spokospace\OpsNotify\Enums\SeenEventStatus;
 use Spokospace\OpsNotify\Models\OpsNotifyLog;
@@ -224,7 +225,7 @@ final class SeenEvents
         $ttl = self::CACHE_SECONDS;
 
         try {
-            $values = OpsNotifyLog::query()
+            $rows = OpsNotifyLog::query()
                 ->where('created_at', '>=', self::since())
                 ->where('status', '!=', DeliveryStatus::Suppressed)
                 ->whereNotNull($column)
@@ -233,9 +234,22 @@ final class SeenEvents
                 ->when($event !== null, fn ($query) => $query->where('event', $event)->whereNull('payload->'.OpsNotifyLog::DIGEST))
                 ->select("{$column} as value")
                 ->selectRaw('count(*) as aggregate')
-                ->groupBy($column)
+                ->groupBy($column);
+
+            // A message sent to several channels has one row per channel. Counted per channel,
+            // the busiest channel's count is the number of messages. Only with more than one
+            // channel defined: the channel is not in the index that covers the plain count.
+            if ($perChannel = count(app(ChannelManager::class)->names()) > 1) {
+                $rows = OpsNotifyLog::query()
+                    ->fromSub($rows->groupBy('channel'), 'per_channel')
+                    ->select('value')
+                    ->selectRaw('max(aggregate) as aggregate')
+                    ->groupBy('value');
+            }
+
+            $values = $rows
                 ->orderByDesc('aggregate')
-                ->orderBy($column)
+                ->orderBy($perChannel ? 'value' : $column)
                 ->limit($limit)
                 ->get()
                 ->mapWithKeys(fn (OpsNotifyLog $row): array => [(string) $row->getAttribute('value') => (int) $row->getAttribute('aggregate')])

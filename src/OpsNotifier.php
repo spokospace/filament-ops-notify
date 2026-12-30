@@ -82,31 +82,61 @@ class OpsNotifier
      * Queue a message. Never throws: a broken notification setup must not break the request
      * that triggered it (saving an inquiry, finishing a build). Problems are logged as warnings.
      *
+     * An event routed to several channels (a rule's `channels`) is queued once per channel; this
+     * returns the first of those rows, sendAll() all of them.
+     *
      * @return OpsNotifyLog|null The log row as queued, or null when skipped or logging is off.
      */
     public function send(OpsMessage $message): ?OpsNotifyLog
     {
-        $log = null;
+        return $this->sendAll($message)[0] ?? null;
+    }
 
+    /**
+     * send(), with the log row of every channel the message was queued for, in the order the
+     * rule lists them. Each channel is its own delivery: one that cannot be logged, queued or (on
+     * the sync queue) delivered is reported as a warning and does not stop the others.
+     *
+     * @return list<OpsNotifyLog> Empty when skipped or logging is off.
+     */
+    public function sendAll(OpsMessage $message): array
+    {
         try {
-            if (! $destination = $this->destinationFor($message)) {
-                return null;
-            }
-
-            if ($this->heldBack($message, $destination, $log)) {
-                return $log;
-            }
-
-            $log = $this->createLog($message, $destination);
-
-            // On the sync queue a failed delivery throws right here; the job has already marked
-            // the row failed, so the caller still gets it back.
-            $this->dispatch($message, $destination, $log);
+            $destinations = $this->resolveDestinations($message, warn: true);
         } catch (Throwable $e) {
             Log::warning('[ops-notify] Could not send "'.$message->event.'": '.$e->getMessage());
+
+            return [];
         }
 
-        return $log;
+        $logs = [];
+
+        foreach ($destinations as $destination) {
+            if ($log = $this->sendThrough($message, $destination)) {
+                $logs[] = $log;
+            }
+        }
+
+        return $logs;
+    }
+
+    /**
+     * @internal send() to one given destination instead of the routed ones, for resending a log
+     *           row where it went the first time. The switches that silence the event still apply.
+     */
+    public function sendTo(OpsMessage $message, Destination $destination): ?OpsNotifyLog
+    {
+        try {
+            if (! $this->accepts($message)) {
+                return null;
+            }
+        } catch (Throwable $e) {
+            Log::warning('[ops-notify] Could not send "'.$message->event.'": '.$e->getMessage());
+
+            return null;
+        }
+
+        return $this->sendThrough($message, $destination);
     }
 
     /**
@@ -124,7 +154,9 @@ class OpsNotifier
     }
 
     /**
-     * Deliver synchronously, bypassing the queue.
+     * Deliver synchronously, bypassing the queue. An event routed to several channels is
+     * delivered to each of them, even when one fails; the first failure is then thrown once all
+     * were tried. Returns the first channel's log row.
      *
      * @throws MessageSkipped when notifications are disabled globally or for this event.
      * @throws ChannelException when the channel rejects the message.
@@ -132,43 +164,169 @@ class OpsNotifier
      */
     public function sendNow(OpsMessage $message): ?OpsNotifyLog
     {
-        $destination = $this->destinationFor($message) ?? throw MessageSkipped::for($message->event);
+        $destinations = $this->resolveDestinations($message, warn: true);
 
-        $log = $this->createLog($message, $destination);
+        return $this->deliverNow($message, $destinations);
+    }
+
+    /**
+     * @internal sendNow() to one given destination instead of the routed ones (see sendTo()).
+     *
+     * @throws MessageSkipped
+     * @throws ChannelException
+     * @throws Throwable
+     */
+    public function sendNowTo(OpsMessage $message, Destination $destination): ?OpsNotifyLog
+    {
+        return $this->deliverNow($message, $this->accepts($message) ? [$destination] : []);
+    }
+
+    /** False when the message must not be sent at all: notifications are off globally or for its event. */
+    public function accepts(OpsMessage $message): bool
+    {
+        return $this->isEnabled()
+            && RoutingRules::sends(RoutingRules::ruleFor((array) config('ops-notify.events', []), $message->event));
+    }
+
+    /**
+     * Where the message goes, or null when it must not be sent at all
+     * (notifications disabled globally or for this event). For an event routed to several
+     * channels this is the first of them; destinationsFor() gives them all.
+     */
+    public function destinationFor(OpsMessage $message): ?Destination
+    {
+        return $this->destinationsFor($message)[0] ?? null;
+    }
+
+    /**
+     * Every destination the message goes to, one per channel. In this order:
+     *
+     * 1. The message's own channel (OpsMessage::channel()): that channel alone.
+     * 2. The rule's `channels` list: each listed channel once. One that is not defined, whose
+     *    driver is unknown or that is not configured is left out. The topic (the message's, else
+     *    the rule's) goes to the Telegram channels only.
+     * 3. The rule's `channel`, else the default channel.
+     *
+     * Empty when the message must not be sent at all (notifications disabled globally or for
+     * this event), or when none of the listed channels can be used.
+     *
+     * @return list<Destination>
+     */
+    public function destinationsFor(OpsMessage $message): array
+    {
+        return $this->resolveDestinations($message, warn: false);
+    }
+
+    /**
+     * @param  bool  $warn  Log a warning for each listed channel that is left out: when sending,
+     *                      not when only asking where a message would go.
+     * @return list<Destination>
+     */
+    private function resolveDestinations(OpsMessage $message, bool $warn): array
+    {
+        if (! $this->isEnabled()) {
+            return [];
+        }
+
+        $rule = RoutingRules::ruleFor((array) config('ops-notify.events', []), $message->event);
+
+        if (! RoutingRules::sends($rule)) {
+            return [];
+        }
+
+        $topic = $message->topic ?? $rule['topic'] ?? null;
+        $topic = filled($topic) ? (string) $topic : null;
+        $listed = $message->channel === null ? RoutingRules::listedChannels($rule) : [];
+
+        if ($listed === []) {
+            return [new Destination(
+                channel: $message->channel ?? $rule['channel'] ?? $this->channels->defaultChannel(),
+                topic: $topic,
+            )];
+        }
+
+        $destinations = [];
+
+        foreach ($listed as $name) {
+            try {
+                $channel = $this->channels->channel($name);
+                $skipped = $channel->isConfigured() ? null : 'the channel is not configured.';
+            } catch (Throwable $e) {
+                $skipped = $e->getMessage();
+            }
+
+            if ($skipped !== null) {
+                if ($warn) {
+                    Log::warning('[ops-notify] Skipped channel "'.$name.'" for "'.$message->event.'": '.$skipped);
+                }
+
+                continue;
+            }
+
+            // A topic is a Telegram forum thread: it means nothing to the other drivers.
+            $destinations[] = new Destination($name, $channel instanceof TelegramChannel ? $topic : null);
+        }
+
+        return $destinations;
+    }
+
+    /**
+     * One destination's share of send(): held back by the burst guard, or logged and queued.
+     * Never throws, so the next destination still gets its turn.
+     */
+    private function sendThrough(OpsMessage $message, Destination $destination): ?OpsNotifyLog
+    {
+        $log = null;
 
         try {
-            $this->deliver($message, $destination, $log);
-        } catch (Throwable $e) {
-            $this->markFailed($log, $e->getMessage());
+            if ($this->heldBack($message, $destination, $log)) {
+                return $log;
+            }
 
-            throw $e;
+            $log = $this->createLog($message, $destination);
+
+            // On the sync queue a failed delivery throws right here; the job has already marked
+            // the row failed, so the caller still gets it back.
+            $this->dispatch($message, $destination, $log);
+        } catch (Throwable $e) {
+            Log::warning('[ops-notify] Could not send "'.$message->event.'": '.$e->getMessage());
         }
 
         return $log;
     }
 
     /**
-     * Where the message goes, or null when it must not be sent at all
-     * (notifications disabled globally or for this event).
+     * @param  list<Destination>  $destinations
+     *
+     * @throws MessageSkipped when there is no destination.
+     * @throws Throwable the first failure, once every destination was tried.
      */
-    public function destinationFor(OpsMessage $message): ?Destination
+    private function deliverNow(OpsMessage $message, array $destinations): ?OpsNotifyLog
     {
-        if (! $this->isEnabled()) {
-            return null;
+        if ($destinations === []) {
+            throw MessageSkipped::for($message->event);
         }
 
-        $rule = RoutingRules::ruleFor((array) config('ops-notify.events', []), $message->event);
+        $logs = [];
+        $failure = null;
 
-        if (! RoutingRules::sends($rule)) {
-            return null;
+        foreach ($destinations as $destination) {
+            $log = null;
+
+            try {
+                $logs[] = $log = $this->createLog($message, $destination);
+                $this->deliver($message, $destination, $log);
+            } catch (Throwable $e) {
+                $this->markFailed($log, $e->getMessage());
+                $failure ??= $e;
+            }
         }
 
-        $topic = $message->topic ?? $rule['topic'] ?? null;
+        if ($failure !== null) {
+            throw $failure;
+        }
 
-        return new Destination(
-            channel: $message->channel ?? $rule['channel'] ?? $this->channels->defaultChannel(),
-            topic: filled($topic) ? (string) $topic : null,
-        );
+        return $logs[0];
     }
 
     /** @internal Called by the queued job and sendNow(). */

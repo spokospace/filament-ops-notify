@@ -11,8 +11,10 @@ use Spokospace\OpsNotify\Support\Destination;
 
 /**
  * @method static OpsNotifyLog|null send(OpsMessage $message)
+ * @method static list<OpsNotifyLog> sendAll(OpsMessage $message)
  * @method static OpsNotifyLog|null sendNow(OpsMessage $message)
  * @method static Destination|null destinationFor(OpsMessage $message)
+ * @method static list<Destination> destinationsFor(OpsMessage $message)
  * @method static ChannelManager channels()
  *
  * @see OpsNotifier

@@ -9,6 +9,7 @@ use Illuminate\Support\Carbon;
 use Spokospace\OpsNotify\Enums\DeliveryStatus;
 use Spokospace\OpsNotify\Enums\Level;
 use Spokospace\OpsNotify\OpsMessage;
+use Spokospace\OpsNotify\Support\Destination;
 
 /**
  * @property int $id
@@ -76,5 +77,11 @@ class OpsNotifyLog extends Model
         // The payload column is nullable, and one edited by hand may lack keys: the row's own event
         // and title fill in for them.
         return OpsMessage::fromArray(($this->payload ?? []) + ['event' => $this->event, 'title' => $this->title]);
+    }
+
+    /** Where the row's message went: a resend goes there again, not through the routing rules. */
+    public function destination(): Destination
+    {
+        return new Destination($this->channel, $this->topic);
     }
 }
