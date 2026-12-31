@@ -8,12 +8,12 @@ use Illuminate\Cache\RateLimiting\Unlimited;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
 use Illuminate\Queue\Jobs\SyncJob;
-use Illuminate\Queue\Middleware\RateLimited;
 use Spokospace\OpsNotify\Exceptions\ChannelException;
 use Spokospace\OpsNotify\Models\OpsNotifyLog;
 use Spokospace\OpsNotify\OpsMessage;
 use Spokospace\OpsNotify\OpsNotifier;
 use Spokospace\OpsNotify\Support\Destination;
+use Spokospace\OpsNotify\Support\FailOpenRateLimited;
 use Throwable;
 
 class SendOpsMessage implements ShouldQueue
@@ -55,12 +55,13 @@ class SendOpsMessage implements ShouldQueue
     /**
      * Keeps a burst inside Telegram's limits instead of bouncing off them with 429s. Not on the
      * sync queue: there release() does nothing, so a throttled message would simply be lost.
+     * With the limiter's cache down the message goes out unthrottled (FailOpenRateLimited).
      *
      * @return list<object>
      */
     public function middleware(): array
     {
-        return $this->job instanceof SyncJob ? [] : [new RateLimited(self::RATE_LIMITER)];
+        return $this->job instanceof SyncJob ? [] : [new FailOpenRateLimited(self::RATE_LIMITER)];
     }
 
     /**

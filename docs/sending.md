@@ -167,8 +167,12 @@ Every message becomes a queued `SendOpsMessage` job.
   or `sync`, which needs no worker and delivers inside the request.
 - **Rate limit:** at most 1 message a second and 20 a minute per channel, the pace Telegram
   accepts in one group (`rate_limit.per_second` / `rate_limit.per_minute`, `0` turns one off).
-  In a burst the rest wait in the queue instead of being rejected. The limiter uses the cache, so
-  it needs a store shared by all workers (redis, database). It is skipped on the `sync` queue.
+  In a burst the rest wait in the queue instead of being rejected. The limiter uses the cache
+  (`cache.limiter`, else the default store), so it needs a store shared by all workers (redis,
+  database). It is skipped on the `sync` queue. If that store is down, messages go out without
+  throttling and each logs a warning, instead of failing after their retries. Laravel's own
+  `queue:work` also reads the default cache store (the `queue:restart` signal), so workers keep
+  running through a cache outage only when the limiter's store is not the default one.
 - **Bursts:** when one event is sent more than 10 times within 5 minutes (an error loop, for
   example, whose messages differ only in an id), the rest are not sent. They appear in the
   history as *Suppressed*, and when the window ends one summary arrives in the same topic:
@@ -181,6 +185,9 @@ Every message becomes a queued `SendOpsMessage` job.
   once the window's digest is on the queue: if the digest cannot be queued, messages go out and
   the next one over the limit tries again (after up to a minute, if the cache failed too). Nothing is held in the last 2 seconds of a window.
   Each window has its own count, so two windows in a row get two digests that add up.
+  If the worker running a digest is killed (out of memory, a deploy), the retried digest still
+  reports the count, but late: about 5 and a half minutes after the kill at worst (a 5-minute
+  lock, one 30 s wait), plus any queue delay.
 - **Retries:** up to 5 real failures (timeouts, 5xx), with a backoff of 10 s, 30 s, 2 min and
   5 min. Waiting for the rate limit, or for Telegram's `retry_after` after a 429, does not count.
   A message still undelivered after `rate_limit.give_up_after_minutes` (60) is marked failed.
