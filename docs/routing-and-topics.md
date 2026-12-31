@@ -112,8 +112,10 @@ Which channels a message goes to, first match first:
 2. The rule's `channels` list: every listed channel, each once. It wins over `channel` in the same
    rule.
 3. The rule's `channel`.
-4. The default channel (`default_channel`). An empty `channels` list counts as not set, so it ends
-   up here too; only `enabled => false` silences an event.
+4. The default channel (`default_channel`).
+
+An empty `channels` list counts as not set: the rule's `channel` applies, else the default channel.
+Only `enabled => false` silences an event.
 
 With a `channels` list:
 
@@ -122,8 +124,9 @@ With a `channels` list:
   **Resend** on a failed row sends to that row's channel only, not to the others again.
   It follows the rules as they are now, so a rule you have fixed since (a mistyped channel, a
   deleted topic) is used: an event that now has one destination goes there, and one with several
-  goes to the row's channel with its current topic. Only when the row's channel is no longer in
-  the list does the resend go to the channel and topic stored in the row.
+  goes to the row's channel with its current topic. The resend goes to the channel and
+  topic stored in the row in two cases: the row's channel is no longer in the list, or none of the
+  listed channels can be used right now (even when the row's channel is still listed).
 - **The topic goes to Telegram channels only**: the rule's `topic`, or the message's `->topic()`,
   applies to every listed channel with the Telegram driver. Other drivers get no topic.
 - **A listed channel that cannot be used is skipped**: one that is not defined, whose driver is not

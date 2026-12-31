@@ -372,8 +372,15 @@ class OpsNotifier
                 $logs[] = $log = $this->createLog($message, $destination);
                 $this->deliver($message, $destination, $log);
             } catch (Throwable $e) {
-                $this->markFailed($log, $e->getMessage());
                 $failure ??= $e;
+
+                // The row is bookkeeping: failing to update it must neither stop the remaining
+                // channels nor replace the delivery error that is thrown below.
+                try {
+                    $this->markFailed($log, $e->getMessage());
+                } catch (Throwable $markError) {
+                    Log::warning('[ops-notify] Could not mark the log row of "'.$message->event.'" on "'.$destination->channel.'" as failed: '.$markError->getMessage());
+                }
             }
         }
 

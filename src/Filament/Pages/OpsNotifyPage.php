@@ -258,8 +258,16 @@ class OpsNotifyPage extends Page implements HasTable
                         // Routed by the current rules, so a rule fixed since the failure is
                         // followed, but to one channel only: the event's other channels got
                         // their own rows, and sending to all of them again would duplicate those.
-                        $message = $record->toMessage();
-                        $destination = app(OpsNotifier::class)->resendDestination($message, $record->destination());
+                        // Resolving reads the rules, which a broken rule or an unreadable setting
+                        // can make throw: say so and keep the row Failed, as a failed send does.
+                        try {
+                            $message = $record->toMessage();
+                            $destination = app(OpsNotifier::class)->resendDestination($message, $record->destination());
+                        } catch (Throwable $e) {
+                            Notification::make()->danger()->title(Trans::get('actions.not_sent'))->body($e->getMessage())->send();
+
+                            return;
+                        }
 
                         // Same path as real messages: through the queue unless it is sync.
                         $sent = app(QueueStatus::class)->isSync()

@@ -530,6 +530,44 @@ describe('resend', function () {
         expect(RecordingChannel::$sent)->toBe([])
             ->and($failed->fresh()->status)->toBe(DeliveryStatus::Failed);
     });
+
+    it('says "Not sent" when the rules cannot be resolved', function (bool $queued) {
+        // A hand-edited rule with a list where one channel name belongs.
+        routeTo(['channel' => ['telegram', 'push']]);
+        if ($queued) {
+            config(['queue.default' => 'database']);
+            Queue::fake();
+        }
+        $failed = failedRow('push');
+
+        Livewire::test(OpsNotifyPage::class)->callTableAction('resend', $failed)->assertNotified('Not sent');
+
+        expect(RecordingChannel::$sent)->toBe([])
+            ->and(OpsNotifyLog::query()->count())->toBe(1)
+            ->and($failed->fresh()->status)->toBe(DeliveryStatus::Failed);
+    })->with(['through the queue' => [true], 'right away' => [false]]);
+});
+
+it('still tries the other channels with sendNow when a failed row cannot be marked failed', function () {
+    routeTo(['channels' => ['telegram', 'push']]);
+    telegramFails();
+    // The database refuses the update that marks the row failed.
+    OpsNotifyLog::updating(function (OpsNotifyLog $log): void {
+        if ($log->status === DeliveryStatus::Failed) {
+            throw new RuntimeException('Deadlock found');
+        }
+    });
+    Log::spy();
+
+    try {
+        expect(fn () => OpsMessage::make('inquiry.created')->sendNow())->toThrow(ChannelException::class, 'Bad Gateway');
+    } finally {
+        OpsNotifyLog::flushEventListeners();
+    }
+
+    expect(RecordingChannel::$sent)->toHaveCount(1)
+        ->and(OpsNotifyLog::query()->where('channel', 'push')->sole()->status)->toBe(DeliveryStatus::Sent);
+    Log::shouldHaveReceived('warning')->withArgs(fn (string $line): bool => str_contains($line, 'Deadlock found'))->once();
 });
 
 it('counts and digests a burst per channel', function () {
