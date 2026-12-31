@@ -259,8 +259,15 @@ final class SeenEvents
     {
         $log = new OpsNotifyLog;
 
-        if ($log->getConnection()->getSchemaBuilder()->hasColumn($log->getTable(), 'send_id')) {
+        $schema = $log->getConnection()->getSchemaBuilder();
+
+        if ($schema->hasColumn($log->getTable(), 'send_id')) {
             return true;
+        }
+
+        // Without the table there is no column to add: the read that follows fails and says so.
+        if (! $schema->hasTable($log->getTable())) {
+            return false;
         }
 
         Log::warning('[ops-notify] The '.$log->getTable().' table has no send_id column, so Settings counts a message sent to several channels once per channel. Run the package migrations.');

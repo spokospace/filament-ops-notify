@@ -14,8 +14,9 @@ use Illuminate\Support\Facades\Schema;
  * they sort the rows and read each one from the table (15 to 20 times slower, measured on
  * MariaDB 10.11). The single-column created_at index stays for pruning and sorting by date.
  *
- * Each change is a statement of its own: on MySQL and MariaDB the column is added instantly
- * and the index is built without blocking writes, while one combined ALTER rebuilds the table.
+ * Each change is a statement of its own: on current MySQL and MariaDB the column is added
+ * instantly and the index is built without blocking writes, while one combined ALTER rebuilds
+ * the table.
  */
 return new class extends Migration
 {
@@ -34,7 +35,9 @@ return new class extends Migration
         if (! Schema::hasColumn(self::TABLE, 'send_id')) {
             Schema::table(self::TABLE, function (Blueprint $table) {
                 // Null for a message with one destination, and for rows from before this column.
-                $column = $table->ulid('send_id')->nullable()->after('channel');
+                // Appended as the last column: MySQL 8.0.12 to 8.0.28 adds a column instantly
+                // only there, and nothing reads the columns by position.
+                $column = $table->ulid('send_id')->nullable();
 
                 // A ULID is ASCII. One byte per character and a binary comparison halve the
                 // time of the distinct count (MariaDB 10.11, 3M rows). Set now: changing it

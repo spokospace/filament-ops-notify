@@ -6,8 +6,10 @@ use Filament\Forms\Components\Hidden;
 use Filament\Forms\Components\Select;
 use Filament\Notifications\Notification;
 use Illuminate\Cache\RateLimiting\Limit;
+use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
@@ -597,6 +599,25 @@ describe('send id', function () {
         return require __DIR__.'/../database/migrations/2026_12_31_000000_add_send_id_to_ops_notify_logs_table.php';
     }
 
+    /**
+     * Makes the queries that read the table's columns throw while `fail` is set, as a database
+     * that cannot be reached for a moment would.
+     *
+     * @return object{fail: bool}
+     */
+    function schemaChecksFail(bool $fail = true): object
+    {
+        $state = (object) ['fail' => $fail];
+
+        DB::listen(function (QueryExecuted $query) use ($state): void {
+            if ($state->fail && preg_match('/pragma_table|information_schema/i', $query->sql) === 1) {
+                throw new RuntimeException('Schema is not readable');
+            }
+        });
+
+        return $state;
+    }
+
     /** @return list<?string> The send id of every row, oldest first. */
     function sendIds(): array
     {
@@ -682,6 +703,29 @@ describe('send id', function () {
 
         expect(SeenEvents::titles())->toBe(['Telegram only', 'Everywhere', 'Half held back'])
             ->and(SeenEvents::counts())->toBe(['bell' => 6]);
+    });
+
+    it('counts a send once when only some of its rows are inside the window', function () {
+        config(['ops-notify.log.prune_after_days' => 7, 'ops-notify.forward_database_notifications.default_event' => 'bell']);
+        $this->freezeSecond();
+        $row = function (string $title, string $channel, ?string $sendId, int $secondsFromEdge): void {
+            OpsNotifyLog::query()
+                ->create(['channel' => $channel, 'send_id' => $sendId, 'event' => 'bell', 'level' => 'info', 'title' => $title, 'payload' => [], 'status' => DeliveryStatus::Sent])
+                ->forceFill(['created_at' => SeenEvents::since()->addSeconds($secondsFromEdge)])->save();
+        };
+
+        // The first row of the send is just too old, its sibling is just inside.
+        $row('Straddling', 'telegram', '01JGAAAAAAAAAAAAAAAAAAAAAA', -1);
+        $row('Straddling', 'push', '01JGAAAAAAAAAAAAAAAAAAAAAA', 1);
+        // Both rows too old.
+        $row('Too old', 'telegram', '01JGBBBBBBBBBBBBBBBBBBBBBB', -2);
+        $row('Too old', 'push', '01JGBBBBBBBBBBBBBBBBBBBBBB', -1);
+        // Two messages, so the order tells that the straddling one counts once, not twice.
+        $row('Twice', 'telegram', null, 1);
+        $row('Twice', 'telegram', null, 1);
+
+        expect(SeenEvents::counts())->toBe(['bell' => 3])
+            ->and(SeenEvents::titles())->toBe(['Twice', 'Straddling']);
     });
 
     it('gives the rows of one send the same id, and each send its own', function () {
@@ -839,6 +883,50 @@ describe('send id', function () {
         Queue::assertPushed(SendOpsMessage::class, 4);
         expect($logs)->toHaveCount(2)
             ->and(OpsNotifyLog::query()->count())->toBe(4);
+    });
+
+    it('sends without the id while the column cannot be checked, and asks again for the next message', function () {
+        routeTo(['channels' => ['telegram', 'push']]);
+        config(['queue.default' => 'database']);
+        Queue::fake();
+        Log::spy();
+        $down = schemaChecksFail();
+
+        $first = OpsNotify::sendAll(OpsMessage::make('inquiry.created')->title('One'));
+        $down->fail = false;
+        $second = OpsNotify::sendAll(OpsMessage::make('inquiry.created')->title('Two'));
+
+        Queue::assertPushed(SendOpsMessage::class, 4);
+        expect($first)->toHaveCount(2)
+            ->and($first[0]->send_id)->toBeNull()
+            ->and($first[1]->send_id)->toBeNull()
+            // No five-minute wait: a check that failed is not an answer.
+            ->and($second[0]->send_id)->toBeString()->toBe($second[1]->send_id);
+        Log::shouldNotHaveReceived('warning', [Mockery::on(fn (string $line): bool => str_contains($line, 'send_id'))]);
+    });
+
+    it('does not write a row twice when the insert fails and the column cannot be checked again', function () {
+        routeTo(['channels' => ['telegram', 'push']]);
+        config(['queue.default' => 'database']);
+        Queue::fake();
+        $down = schemaChecksFail(false);
+        // Fails after the row is written, and takes the schema queries down with it.
+        OpsNotifyLog::created(function (OpsNotifyLog $log) use ($down): void {
+            if ($log->channel === 'telegram' && ! $down->fail) {
+                $down->fail = true;
+
+                throw new RuntimeException('Server has gone away');
+            }
+        });
+
+        try {
+            OpsNotify::sendAll(OpsMessage::make('inquiry.created'));
+        } finally {
+            OpsNotifyLog::flushEventListeners();
+            $down->fail = false;
+        }
+
+        expect(OpsNotifyLog::query()->pluck('channel')->all())->toBe(['telegram', 'push']);
     });
 
     it('does not write a row twice when the insert fails for another reason', function () {

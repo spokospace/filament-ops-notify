@@ -573,7 +573,7 @@ class OpsNotifier
             'status' => $status,
         ];
 
-        if ($sendId === null || ! $this->logHasSendId()) {
+        if ($sendId === null || $this->logHasSendId() !== true) {
             return OpsNotifyLog::query()->create($row);
         }
 
@@ -582,10 +582,11 @@ class OpsNotifier
         } catch (Throwable $e) {
             // The column may have gone since it was last checked (a migration rolled back under
             // a running worker). Only then is the row written again: with the column in place
-            // the failure has another cause, and the row may even exist already.
+            // the failure has another cause, and the row may even exist already. The same goes
+            // when the check itself fails: a second insert could then be a second row.
             $this->hasSendId = null;
 
-            if ($this->logHasSendId()) {
+            if ($this->logHasSendId() !== false) {
                 throw $e;
             }
 
@@ -601,8 +602,10 @@ class OpsNotifier
      *
      * The answer is kept for the life of this instance; a "no" is checked again after a few
      * minutes, so a worker picks the column up without a restart and warns only that often.
+     *
+     * @return bool|null Null when the table could not be asked. Not kept: the next row asks again.
      */
-    private function logHasSendId(): bool
+    private function logHasSendId(): ?bool
     {
         if ($this->hasSendId === true) {
             return true;
@@ -617,7 +620,7 @@ class OpsNotifier
             $this->hasSendId = $log->getConnection()->getSchemaBuilder()->hasColumn($log->getTable(), 'send_id');
         } catch (Throwable) {
             // Unknown: leave the id out of this row and ask again for the next one.
-            return false;
+            return null;
         }
 
         $this->sendIdCheckedAt = now()->getTimestamp();
