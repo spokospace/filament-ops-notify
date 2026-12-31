@@ -6,7 +6,6 @@ use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
-use Spokospace\OpsNotify\ChannelManager;
 use Spokospace\OpsNotify\Enums\DeliveryStatus;
 use Spokospace\OpsNotify\Enums\SeenEventStatus;
 use Spokospace\OpsNotify\Models\OpsNotifyLog;
@@ -32,6 +31,13 @@ final class SeenEvents
 
     /** A failed read is retried sooner, but not on every request. */
     private const FAILED_CACHE_SECONDS = 60;
+
+    /**
+     * Messages in a group of log rows. A message sent to several channels has one row per
+     * channel, all with one `send_id`: those count once. A row without an id (one destination,
+     * or older than the column) is a message of its own.
+     */
+    private const MESSAGES = 'count(distinct send_id) + sum(case when send_id is null then 1 else 0 end)';
 
     /** Days of history to read: 30, or fewer when the log is pruned sooner. */
     public static function days(): int
@@ -204,8 +210,9 @@ final class SeenEvents
 
     /**
      * Counts of one column's values without held-back burst messages; for one event, also
-     * without burst digests, whose titles are not notification titles. Settings must open even when the history table is missing or
-     * unreadable, or the cache is down, so a failed read suggests nothing.
+     * without burst digests, whose titles are not notification titles. Settings must open even
+     * when the history table is missing or unreadable, or the cache is down, so a failed read
+     * suggests nothing.
      *
      * @return array<string, int>
      */
@@ -225,35 +232,7 @@ final class SeenEvents
         $ttl = self::CACHE_SECONDS;
 
         try {
-            $rows = OpsNotifyLog::query()
-                ->where('created_at', '>=', self::since())
-                ->where('status', '!=', DeliveryStatus::Suppressed)
-                ->whereNotNull($column)
-                // Only for one event's titles: reading the payload of every row in the window
-                // would give up the index that covers the event counts.
-                ->when($event !== null, fn ($query) => $query->where('event', $event)->whereNull('payload->'.OpsNotifyLog::DIGEST))
-                ->select("{$column} as value")
-                ->selectRaw('count(*) as aggregate')
-                ->groupBy($column);
-
-            // A message sent to several channels has one row per channel. Counted per channel,
-            // the busiest channel's count is the number of messages. Only with more than one
-            // channel defined: the channel is not in the index that covers the plain count.
-            if ($perChannel = count(app(ChannelManager::class)->names()) > 1) {
-                $rows = OpsNotifyLog::query()
-                    ->fromSub($rows->groupBy('channel'), 'per_channel')
-                    ->select('value')
-                    ->selectRaw('max(aggregate) as aggregate')
-                    ->groupBy('value');
-            }
-
-            $values = $rows
-                ->orderByDesc('aggregate')
-                ->orderBy($perChannel ? 'value' : $column)
-                ->limit($limit)
-                ->get()
-                ->mapWithKeys(fn (OpsNotifyLog $row): array => [(string) $row->getAttribute('value') => (int) $row->getAttribute('aggregate')])
-                ->all();
+            $values = self::read($column, $limit, $event, self::hasSendId() ? self::MESSAGES : 'count(*)');
         } catch (Throwable $e) {
             Log::warning('[ops-notify] Could not read recent events for Settings: '.$e->getMessage());
             [$values, $ttl] = [[], self::FAILED_CACHE_SECONDS];
@@ -266,5 +245,48 @@ final class SeenEvents
         }
 
         return $values;
+    }
+
+    /**
+     * False in an app that runs the migrations itself (ops-notify.run_migrations) and has not
+     * run the one that adds `send_id`. Rows are then counted instead of messages: the same
+     * number, except for a message sent to several channels. Asked first, not found out from a
+     * failed count, which would abort an open transaction on PostgreSQL.
+     */
+    private static function hasSendId(): bool
+    {
+        $log = new OpsNotifyLog;
+
+        if ($log->getConnection()->getSchemaBuilder()->hasColumn($log->getTable(), 'send_id')) {
+            return true;
+        }
+
+        Log::warning('[ops-notify] The '.$log->getTable().' table has no send_id column, so Settings counts a message sent to several channels once per channel. Run the package migrations.');
+
+        return false;
+    }
+
+    /**
+     * @param  literal-string  $aggregate  SQL that counts a group's messages.
+     * @return array<string, int>
+     */
+    private static function read(string $column, int $limit, ?string $event, string $aggregate): array
+    {
+        return OpsNotifyLog::query()
+            ->where('created_at', '>=', self::since())
+            ->where('status', '!=', DeliveryStatus::Suppressed)
+            ->whereNotNull($column)
+            // Only for one event's titles: reading the payload of every row in the window
+            // would give up the index that covers the event counts.
+            ->when($event !== null, fn ($query) => $query->where('event', $event)->whereNull('payload->'.OpsNotifyLog::DIGEST))
+            ->select("{$column} as value")
+            ->selectRaw($aggregate.' as aggregate')
+            ->groupBy($column)
+            ->orderByDesc('aggregate')
+            ->orderBy($column)
+            ->limit($limit)
+            ->get()
+            ->mapWithKeys(fn (OpsNotifyLog $row): array => [(string) $row->getAttribute('value') => (int) $row->getAttribute('aggregate')])
+            ->all();
     }
 }

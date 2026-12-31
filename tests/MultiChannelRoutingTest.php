@@ -7,9 +7,11 @@ use Filament\Forms\Components\Select;
 use Filament\Notifications\Notification;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Facades\Schema;
 use Livewire\Livewire;
 use Spokospace\OpsNotify\ChannelManager;
 use Spokospace\OpsNotify\Enums\DeliveryStatus;
@@ -588,21 +590,274 @@ it('counts and digests a burst per channel', function () {
         ->and(OpsNotifyLog::query()->where('channel', 'push')->where('status', DeliveryStatus::Suppressed)->count())->toBe(3);
 });
 
-it('counts a message sent to several channels once among the seen events', function () {
-    routeTo(['channels' => ['telegram', 'push']]);
-    telegramSends();
-
-    foreach (range(1, 3) as $i) {
-        OpsMessage::make('inquiry.created')->title("Inquiry {$i}")->send();
+describe('send id', function () {
+    /** The migration that adds the column, to roll it back and run it again. */
+    function sendIdMigration(): object
+    {
+        return require __DIR__.'/../database/migrations/2026_12_31_000000_add_send_id_to_ops_notify_logs_table.php';
     }
-    OpsMessage::make('build.done')->title('Build')->send();
-    OpsMessage::make('filament.notification')->title('Bell')->channel('push')->send();
-    OpsMessage::make('filament.notification')->title('Bell')->field('n', 2)->channel('push')->send();
-    OpsMessage::make('filament.notification')->title('Bell')->field('n', 3)->send();
 
-    expect(OpsNotifyLog::query()->count())->toBe(10)
-        ->and(SeenEvents::counts())->toBe(['inquiry.created' => 3, 'filament.notification' => 2, 'build.done' => 1])
-        ->and(SeenEvents::titles())->toBe(['Bell']);
+    /** @return list<?string> The send id of every row, oldest first. */
+    function sendIds(): array
+    {
+        return OpsNotifyLog::query()->orderBy('id')->pluck('send_id')->all();
+    }
+
+    it('counts a message sent to several channels once among the seen events', function () {
+        routeTo(['channels' => ['telegram', 'push']]);
+        telegramSends();
+
+        foreach (range(1, 3) as $i) {
+            OpsMessage::make('inquiry.created')->title("Inquiry {$i}")->send();
+        }
+        OpsMessage::make('build.done')->title('Build')->send();
+        OpsMessage::make('filament.notification')->title('Bell')->channel('push')->send();
+        OpsMessage::make('filament.notification')->title('Bell')->field('n', 2)->channel('push')->send();
+        OpsMessage::make('filament.notification')->title('Bell')->field('n', 3)->send();
+
+        expect(OpsNotifyLog::query()->count())->toBe(10)
+            ->and(SeenEvents::counts())->toBe(['filament.notification' => 3, 'inquiry.created' => 3, 'build.done' => 1])
+            ->and(SeenEvents::titles())->toBe(['Bell']);
+    });
+
+    it('counts separate messages to different channels each', function () {
+        routeTo(['channels' => ['telegram', 'push']]);
+        telegramSends();
+
+        OpsMessage::make('inquiry.created')->title('One')->channel('telegram')->send();
+        OpsMessage::make('inquiry.created')->title('Two')->channel('push')->send();
+        OpsMessage::make('build.done')->title('Both')->send();
+
+        expect(SeenEvents::counts())->toBe(['inquiry.created' => 2, 'build.done' => 1]);
+    });
+
+    it('counts the history the same after a channel is removed from the config', function () {
+        routeTo(['channels' => ['telegram', 'push']]);
+        telegramSends();
+
+        OpsMessage::make('inquiry.created')->title('Both')->send();
+        OpsMessage::make('inquiry.created')->title('One')->channel('telegram')->send();
+        OpsMessage::make('inquiry.created')->title('Two')->channel('push')->send();
+
+        expect(SeenEvents::counts())->toBe(['inquiry.created' => 3]);
+
+        Cache::flush();
+        config(['ops-notify.channels' => ['telegram' => config('ops-notify.channels.telegram')]]);
+
+        expect(SeenEvents::counts())->toBe(['inquiry.created' => 3]);
+    });
+
+    it('counts rows without a send id one each', function () {
+        foreach (['telegram', 'telegram', 'push'] as $channel) {
+            OpsNotifyLog::query()->create(['channel' => $channel, 'event' => 'old.event', 'level' => 'info', 'title' => 'Old', 'payload' => [], 'status' => DeliveryStatus::Sent]);
+        }
+        foreach (['telegram', 'push'] as $channel) {
+            OpsNotifyLog::query()->create(['channel' => $channel, 'send_id' => '01JGAAAAAAAAAAAAAAAAAAAAAA', 'event' => 'old.event', 'level' => 'info', 'title' => 'Old', 'payload' => [], 'status' => DeliveryStatus::Sent]);
+        }
+        config(['ops-notify.forward_database_notifications.default_event' => 'old.event']);
+
+        expect(SeenEvents::counts())->toBe(['old.event' => 4])
+            ->and(SeenEvents::titles())->toBe(['Old']);
+    });
+
+    it('gives the rows of one send the same id, and each send its own', function () {
+        routeTo(['channels' => ['telegram', 'push']]);
+        config(['queue.default' => 'database']);
+        Queue::fake();
+
+        $first = OpsNotify::sendAll(OpsMessage::make('inquiry.created')->title('One'));
+        $second = OpsNotify::sendAll(OpsMessage::make('inquiry.created')->title('Two'));
+
+        expect($first)->toHaveCount(2)
+            ->and($first[0]->send_id)->toBeString()->toHaveLength(26)->toBe($first[1]->send_id)
+            ->and($second[0]->send_id)->toBeString()->toBe($second[1]->send_id)->not->toBe($first[0]->send_id)
+            ->and(sendIds())->toBe([$first[0]->send_id, $first[0]->send_id, $second[0]->send_id, $second[0]->send_id]);
+    });
+
+    it('leaves it empty for a message with one destination', function (array $rule, ?string $channel) {
+        routeTo($rule);
+        telegramSends();
+
+        $message = OpsMessage::make('inquiry.created');
+        $channel === null ? $message->send() : $message->channel($channel)->send();
+        OpsMessage::make('inquiry.created')->title('Now')->sendNow();
+
+        expect(sendIds())->toBe([null, null]);
+    })->with([
+        'no channels list' => [['topic' => '3'], null],
+        'one listed channel' => [['channels' => ['push']], null],
+        'one usable channel of two listed' => [['channels' => ['telegram', 'gone']], null],
+    ]);
+
+    it('leaves it empty when the message names its own channel', function () {
+        routeTo(['channels' => ['telegram', 'push']]);
+
+        OpsMessage::make('inquiry.created')->channel('push')->send();
+
+        expect(sendIds())->toBe([null]);
+    });
+
+    it('sets it with sendNow too', function () {
+        routeTo(['channels' => ['telegram', 'push']]);
+        telegramSends();
+
+        OpsMessage::make('inquiry.created')->sendNow();
+
+        [$telegram, $push] = sendIds();
+
+        expect($telegram)->toBeString()->toBe($push);
+    });
+
+    it('leaves it empty on a resend', function () {
+        fakeBotRights();
+        Http::fake(['*/getMe' => Http::response(['ok' => true, 'result' => ['username' => 'bot']])]);
+        Filament::setCurrentPanel('admin');
+        $this->actingAs($this->admin());
+        routeTo(['channels' => ['telegram', 'push']]);
+        Http::fakeSequence('*/sendMessage')
+            ->push(['ok' => false, 'description' => 'Bad Gateway'], 502)
+            ->push(['ok' => true, 'result' => ['message_id' => 9]]);
+
+        OpsMessage::make('inquiry.created')->send();
+        $failed = OpsNotifyLog::query()->where('channel', 'telegram')->sole();
+
+        Livewire::test(OpsNotifyPage::class)->callTableAction('resend', $failed)->assertNotified('Sent');
+
+        [$telegram, $push, $resent] = sendIds();
+
+        expect($telegram)->toBeString()->toBe($push)
+            ->and($resent)->toBeNull();
+
+        // The resend is a message of its own: it reached the chat a second time.
+        expect(SeenEvents::counts())->toBe(['inquiry.created' => 2]);
+    });
+
+    it('gives it to the rows held back by a burst, and none to the digests', function () {
+        routeTo(['channels' => ['telegram', 'push']], 'error.*');
+        config(['queue.default' => 'database', 'ops-notify.burst' => ['max_per_event' => 1, 'window_minutes' => 5]]);
+        Queue::fake();
+
+        OpsMessage::make('error.thrown')->title('One')->send();
+        $held = OpsNotify::sendAll(OpsMessage::make('error.thrown')->title('Two'));
+
+        expect($held)->toHaveCount(2)
+            ->and($held[0]->status)->toBe(DeliveryStatus::Suppressed)
+            ->and($held[0]->send_id)->toBeString()->toBe($held[1]->send_id);
+
+        $digest = OpsNotify::queue(OpsMessage::make('error.thrown')->title('Digest'), new Destination('push'), digest: true);
+
+        expect($digest->send_id)->toBeNull();
+    });
+
+    describe('before the migration has run', function () {
+        beforeEach(function () {
+            sendIdMigration()->down();
+            routeTo(['channels' => ['telegram', 'push']]);
+        });
+
+        it('still logs and queues a message sent to several channels, and warns once', function () {
+            config(['queue.default' => 'database']);
+            Queue::fake();
+            Log::spy();
+
+            $logs = [
+                ...OpsNotify::sendAll(OpsMessage::make('inquiry.created')->title('One')),
+                ...OpsNotify::sendAll(OpsMessage::make('inquiry.created')->title('Two')),
+            ];
+
+            Queue::assertPushed(SendOpsMessage::class, 4);
+            expect($logs)->toHaveCount(4)
+                ->and(OpsNotifyLog::query()->pluck('channel')->all())->toBe(['telegram', 'push', 'telegram', 'push']);
+            Log::shouldHaveReceived('warning')->withArgs(fn (string $line): bool => str_contains($line, 'send_id'))->once();
+        });
+
+        it('still delivers with sendNow', function () {
+            telegramSends();
+
+            OpsMessage::make('inquiry.created')->sendNow();
+
+            expect(RecordingChannel::$sent)->toHaveCount(1)
+                ->and(OpsNotifyLog::query()->pluck('status')->all())->toBe([DeliveryStatus::Sent, DeliveryStatus::Sent]);
+        });
+
+        it('uses the column as soon as it is there', function () {
+            config(['queue.default' => 'database']);
+            Queue::fake();
+
+            OpsNotify::sendAll(OpsMessage::make('inquiry.created')->title('One'));
+            sendIdMigration()->up();
+            $this->travel(6)->minutes();
+            $logs = OpsNotify::sendAll(OpsMessage::make('inquiry.created')->title('Two'));
+
+            expect($logs[0]->send_id)->toBeString()->toBe($logs[1]->send_id);
+        });
+
+        it('counts rows instead of messages among the seen events', function () {
+            telegramSends();
+            Log::spy();
+
+            OpsMessage::make('inquiry.created')->send();
+
+            expect(SeenEvents::counts())->toBe(['inquiry.created' => 2]);
+            Log::shouldHaveReceived('warning')->withArgs(fn (string $line): bool => str_contains($line, 'Settings counts a message sent to several channels once per channel'))->once();
+        });
+    });
+
+    it('still writes the rows when the column goes away under a running process', function () {
+        routeTo(['channels' => ['telegram', 'push']]);
+        config(['queue.default' => 'database']);
+        Queue::fake();
+
+        OpsNotify::sendAll(OpsMessage::make('inquiry.created')->title('One'));
+        sendIdMigration()->down();
+        $logs = OpsNotify::sendAll(OpsMessage::make('inquiry.created')->title('Two'));
+
+        Queue::assertPushed(SendOpsMessage::class, 4);
+        expect($logs)->toHaveCount(2)
+            ->and(OpsNotifyLog::query()->count())->toBe(4);
+    });
+
+    it('does not write a row twice when the insert fails for another reason', function () {
+        routeTo(['channels' => ['telegram', 'push']]);
+        config(['queue.default' => 'database']);
+        Queue::fake();
+        // Fails after the row is written, as a lost connection would.
+        OpsNotifyLog::created(function (OpsNotifyLog $log): void {
+            if ($log->channel === 'telegram') {
+                throw new RuntimeException('Server has gone away');
+            }
+        });
+
+        try {
+            OpsNotify::sendAll(OpsMessage::make('inquiry.created'));
+        } finally {
+            OpsNotifyLog::flushEventListeners();
+        }
+
+        expect(OpsNotifyLog::query()->pluck('channel')->all())->toBe(['telegram', 'push']);
+    });
+
+    it('rolls the migration back and runs it again', function () {
+        $index = 'ops_notify_logs_created_at_event_status';
+
+        expect(Schema::hasColumn('ops_notify_logs', 'send_id'))->toBeTrue()
+            ->and(Schema::hasIndex('ops_notify_logs', "{$index}_send_id_index"))->toBeTrue()
+            ->and(Schema::hasIndex('ops_notify_logs', "{$index}_index"))->toBeFalse();
+
+        sendIdMigration()->down();
+        sendIdMigration()->down();
+
+        expect(Schema::hasColumn('ops_notify_logs', 'send_id'))->toBeFalse()
+            ->and(Schema::hasIndex('ops_notify_logs', "{$index}_send_id_index"))->toBeFalse()
+            ->and(Schema::hasIndex('ops_notify_logs', "{$index}_index"))->toBeTrue();
+
+        sendIdMigration()->up();
+        sendIdMigration()->up();
+
+        expect(Schema::hasColumn('ops_notify_logs', 'send_id'))->toBeTrue()
+            ->and(Schema::hasIndex('ops_notify_logs', "{$index}_send_id_index"))->toBeTrue()
+            ->and(Schema::hasIndex('ops_notify_logs', "{$index}_index"))->toBeFalse();
+    });
 });
 
 describe('settings', function () {
