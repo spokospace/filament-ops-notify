@@ -46,15 +46,20 @@ migrations again first: `vendor:publish` adds the new ones and leaves the ones y
   to [several channels](routing-and-topics.md#sending-an-event-to-several-channels), so Settings
   counts that message once. The index `ops_notify_logs_created_at_event_status_index` is replaced
   by `ops_notify_logs_event_created_at_status_send_id_index`. On MySQL and MariaDB both changes
-  are made online, without blocking writes to the log; adding the column is instant on current
-  versions (MySQL 8.0.12 and later, MariaDB 10.3 and later). Measured on MariaDB 10.11 with
-  3 million rows: 0.03 seconds for the column and 24 seconds for the index, about 8 seconds per
-  million rows. Until the migration runs, messages are sent and logged as before, without the
-  id: a message sent to several channels is then counted once per channel, and the application
-  log gets a warning about the missing column. The warning, and the one schema query behind it,
-  comes at most once per process every five minutes, not once per message: a queue worker
-  repeats it every five minutes, while under PHP-FPM each request that sends to several
-  channels logs it once. Rows written before the migration keep counting one each.
+  are made online, so the log stays writable while they run; adding the column is instant on
+  current versions (MySQL 8.0.12 and later, MariaDB 10.3 and later). Like any schema change
+  there, each one still needs a brief metadata lock on the table: a transaction that is open on
+  the log makes the migration wait, and writes to the log wait behind it. Measured on MariaDB
+  10.11 with 3 million rows: 0.03 seconds for the column and 24 seconds for the index, about
+  8 seconds per million rows, with writes going on throughout. Until the migration runs,
+  messages are sent and logged as before, without the id: a message sent to several channels is
+  then counted once per channel, and the application log gets a warning about the missing
+  column. The warning, and the one schema query behind it, comes at most once per process every
+  five minutes, not once per message: a queue worker repeats it every five minutes, while under
+  PHP-FPM each request that sends to several channels logs it once. Settings logs a warning of
+  its own, worded differently, whenever it reads the log for its event and title suggestions;
+  those are cached for five minutes each. Rows written before the migration keep counting one
+  each.
 
 The config file is optional. Most settings can be edited in the panel. See [Settings](settings.md).
 

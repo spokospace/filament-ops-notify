@@ -28,6 +28,9 @@ class OpsNotifier
     /** Seconds before the log table is checked again for a `send_id` column it did not have. */
     private const SEND_ID_RECHECK_SECONDS = 300;
 
+    /** The savepoint around a log insert. Laravel's own are named trans2, trans3, ... */
+    private const LOG_SAVEPOINT = 'ops_notify_log_insert';
+
     /** Whether the log table has the `send_id` column; null until checked. */
     private ?bool $hasSendId = null;
 
@@ -578,12 +581,13 @@ class OpsNotifier
         }
 
         try {
-            return OpsNotifyLog::query()->create($row + ['send_id' => $sendId]);
+            return $this->insertInSavepoint($row + ['send_id' => $sendId]);
         } catch (Throwable $e) {
             // The column may have gone since it was last checked (a migration rolled back under
             // a running worker). Only then is the row written again: with the column in place
-            // the failure has another cause, and the row may even exist already. The same goes
-            // when the check itself fails: a second insert could then be a second row.
+            // the failure has another cause, and outside a transaction the row may even exist
+            // already. The same goes when the check itself fails: a second insert could then
+            // be a second row.
             $this->hasSendId = null;
 
             if ($this->logHasSendId() !== false) {
@@ -592,6 +596,62 @@ class OpsNotifier
 
             return OpsNotifyLog::query()->create($row);
         }
+    }
+
+    /**
+     * Inserts a log row, inside a transaction of the app's own in a savepoint: without one, a
+     * failed insert aborts that whole transaction on PostgreSQL, and neither the column check
+     * nor a second insert could follow. Two cheap statements more, and only for a message sent
+     * to several channels from inside a transaction.
+     *
+     * The savepoint is the package's own, not a nested Connection::transaction(): that would
+     * fire the app's transaction events for every row, never release the savepoint, and leave
+     * the connection's transaction level one too high if the rollback to it failed.
+     *
+     * @param  array<string, mixed>  $row
+     *
+     * @throws Throwable the failure of the insert itself, never that of the savepoint.
+     */
+    private function insertInSavepoint(array $row): OpsNotifyLog
+    {
+        $connection = (new OpsNotifyLog)->getConnection();
+        $grammar = $connection->getQueryGrammar();
+
+        if ($connection->transactionLevel() === 0 || ! $grammar->supportsSavepoints()) {
+            return OpsNotifyLog::query()->create($row);
+        }
+
+        try {
+            $pdo = $connection->getPdo();
+            $pdo->exec($grammar->compileSavepoint(self::LOG_SAVEPOINT));
+        } catch (Throwable) {
+            // No savepoint, e.g. no transaction is really open on PostgreSQL: insert without.
+            return OpsNotifyLog::query()->create($row);
+        }
+
+        // SQL Server has no statement to release a savepoint, and does not need one.
+        $release = $connection->getDriverName() === 'sqlsrv' ? null : 'RELEASE SAVEPOINT '.self::LOG_SAVEPOINT;
+
+        try {
+            $log = OpsNotifyLog::query()->create($row);
+        } catch (Throwable $e) {
+            try {
+                $pdo->exec($grammar->compileSavepointRollBack(self::LOG_SAVEPOINT));
+                $release === null || $pdo->exec($release);
+            } catch (Throwable) {
+                // The savepoint is gone (a commit in between): the insert's error is the one to report.
+            }
+
+            throw $e;
+        }
+
+        try {
+            $release === null || $pdo->exec($release);
+        } catch (Throwable) {
+            // The savepoint is gone, the row is written.
+        }
+
+        return $log;
     }
 
     /**
