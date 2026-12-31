@@ -72,7 +72,7 @@ OpsMessage::make('build.completed')
 | `button(string $label, string $url)` | Inline URL button |
 | `topic(int\|string\|null)` / `channel(?string)` | Override routing |
 | `send(): ?OpsNotifyLog` | Queues the message. **Never throws**; problems are logged as warnings |
-| `sendNow(): ?OpsNotifyLog` | Delivers synchronously. Throws `MessageSkipped` (disabled) or `ChannelException` (rejected) |
+| `sendNow(): ?OpsNotifyLog` | Delivers synchronously. Throws `MessageSkipped` (disabled, or no listed channel usable) or `ChannelException` (rejected) |
 
 `send()` is safe in request code, such as saving an inquiry. A broken notification setup never
 breaks the request that triggered it.
@@ -154,7 +154,9 @@ The facade is aliased automatically and proxies `OpsNotifier`:
 |---|---|
 | `OpsNotify::send(OpsMessage)` | Same as `$message->send()`: queues, never throws |
 | `OpsNotify::sendNow(OpsMessage)` | Same as `$message->sendNow()` |
-| `OpsNotify::destinationFor(OpsMessage)` | The channel and topic the message would go to, or `null` when it would not be sent |
+| `OpsNotify::sendAll(OpsMessage)` | `send()` to every channel, returning one delivery log row per channel ([several channels](routing-and-topics.md#sending-an-event-to-several-channels)). A row is not proof of queueing: check its `status` (a message held by the burst guard comes back `Suppressed`, one that could not be queued may come back too), and with logging off the list is empty even though the messages were queued |
+| `OpsNotify::destinationFor(OpsMessage)` | The channel and topic the message would go to (the first, when its rule lists several channels), or `null` when it would not be sent |
+| `OpsNotify::destinationsFor(OpsMessage)` | Every channel and topic the message would go to; empty when it would not be sent |
 | `OpsNotify::channels()` | The `ChannelManager`, for example to register a [driver](drivers.md) |
 
 ## Delivery

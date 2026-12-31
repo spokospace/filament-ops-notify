@@ -115,6 +115,8 @@ return [
         'routing' => 'Olay yönlendirme',
         'routing_description' => 'Her mesajın inquiry.created gibi bir olay adı vardır. Bir kural, eşleşen olayları bir konuya gönderir; * her şeyle eşleşir, bu yüzden inquiry.* tüm talep olaylarını yakalar. Kurallar yukarıdan aşağı kontrol edilir ve ilk eşleşme geçerli olur. Eşleşmeyen olaylar varsayılan konuya gider.',
         'pattern' => 'Desen',
+        'rule_channels' => 'Kanallar',
+        'rule_channels_default' => 'Varsayılan (:channel)',
         'seen_recent' => 'Son :count günün olayları ve mesaj sayıları.|Son :count günün olayları ve mesaj sayıları.',
         'seen_click' => 'Yönlendirme kuralı eklemek için bir olaya tıklayın.',
         'seen_rule_added' => ':pattern kuralı eklendi: konusunu seçin ve ayarları kaydedin.',

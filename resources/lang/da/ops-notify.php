@@ -115,6 +115,8 @@ return [
         'routing' => 'Routing af hændelser',
         'routing_description' => 'Hver besked har et hændelsesnavn, fx inquiry.created. En regel sender matchende hændelser til et emne; * matcher alt, så inquiry.* fanger alle forespørgselshændelser. Reglerne tjekkes oppefra, og første match vinder. Hændelser uden match går til standardemnet.',
         'pattern' => 'Mønster',
+        'rule_channels' => 'Kanaler',
+        'rule_channels_default' => 'Standard (:channel)',
         'seen_recent' => 'Hændelser fra den seneste :count dag med antal beskeder.|Hændelser fra de seneste :count dage med antal beskeder.',
         'seen_click' => 'Klik på en hændelse for at tilføje en routingregel for den.',
         'seen_rule_added' => 'Reglen :pattern er tilføjet: vælg dens emne, og gem indstillingerne.',

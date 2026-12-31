@@ -84,7 +84,10 @@ example another group for errors) is config-only:
 ],
 ```
 
-Route events to it with `events.*.channel` or `->channel('telegram_errors')`, and find its chat id
+Route events to it with `events.*.channel` or `->channel('telegram_errors')`, or to both channels
+at once with `events.*.channels`
+([Sending an event to several channels](routing-and-topics.md#sending-an-event-to-several-channels)),
+and find its chat id
 with `php artisan ops-notify:telegram-chats --channel=telegram_errors`.
 
 ## Languages

@@ -115,6 +115,8 @@ return [
         'routing' => 'Rutarea evenimentelor',
         'routing_description' => 'Fiecare mesaj are un nume de eveniment, de exemplu inquiry.created. O regulă trimite evenimentele potrivite într-un subiect; * se potrivește cu orice, deci inquiry.* prinde orice eveniment de solicitare. Regulile sunt verificate de sus în jos și se aplică prima potrivire. Evenimentele fără potrivire merg în subiectul implicit.',
         'pattern' => 'Șablon',
+        'rule_channels' => 'Canale',
+        'rule_channels_default' => 'Implicit (:channel)',
         'seen_recent' => 'Evenimentele din ultima :count zi, cu numărul de mesaje.|Evenimentele din ultimele :count zile, cu numărul de mesaje.|Evenimentele din ultimele :count de zile, cu numărul de mesaje.',
         'seen_click' => 'Faceți clic pe un eveniment pentru a-i adăuga o regulă de rutare.',
         'seen_rule_added' => 'Regula :pattern a fost adăugată: alegeți subiectul și salvați setările.',

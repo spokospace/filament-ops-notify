@@ -56,6 +56,12 @@ app(\Spokospace\OpsNotify\ChannelManager::class)
 
 The creator receives the channel config plus `name` and `service` (the message prefix).
 
+A rule can also list the channel next to others (`'channels' => ['telegram', 'webhook']`, see
+[Sending an event to several channels](routing-and-topics.md#sending-an-event-to-several-channels)).
+For listed channels the package calls `isConfigured()` before each message and skips a channel
+that returns `false`, so keep it cheap: check the config, do not call the network. A listed
+channel with a custom driver gets no topic.
+
 ## Optional contracts
 
 | Contract | Used for |

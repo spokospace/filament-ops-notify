@@ -67,6 +67,16 @@ class ChannelManager
         return (string) config('ops-notify.default_channel', 'telegram');
     }
 
+    /**
+     * Names of the channels defined in config('ops-notify.channels').
+     *
+     * @return list<string>
+     */
+    public function names(): array
+    {
+        return array_map(strval(...), array_keys(array_filter((array) config('ops-notify.channels', []), is_array(...))));
+    }
+
     /** @param  Closure(Container, array<string, mixed>): Channel  $creator */
     public function extend(string $driver, Closure $creator): static
     {
