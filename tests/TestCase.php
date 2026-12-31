@@ -13,17 +13,59 @@ use Filament\Schemas\SchemasServiceProvider;
 use Filament\Support\SupportServiceProvider;
 use Filament\Tables\TablesServiceProvider;
 use Filament\Widgets\WidgetsServiceProvider;
+use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Http;
 use Livewire\LivewireServiceProvider;
 use Orchestra\Testbench\TestCase as Orchestra;
 use RyanChandler\BladeCaptureDirective\BladeCaptureDirectiveServiceProvider;
 use Spokospace\OpsNotify\OpsNotifyServiceProvider;
+use Spokospace\OpsNotify\Tests\Fixtures\GuardedHttpFactory;
 use Spokospace\OpsNotify\Tests\Fixtures\TestPanelProvider;
 use Spokospace\OpsNotify\Tests\Fixtures\User;
 
 abstract class TestCase extends Orchestra
 {
     use RefreshDatabase;
+
+    /** @var list<GuardedHttpFactory> */
+    private array $http = [];
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        $this->resetHttpFakes();
+    }
+
+    protected function tearDown(): void
+    {
+        parent::tearDown();
+
+        // Checked here, not left to the exception: the package contains delivery failures by design.
+        // Read after the parent teardown, so requests made by its callbacks are counted too.
+        $this->assertSame([], $this->stray(), 'The test made HTTP requests without a matching Http::fake().');
+    }
+
+    /**
+     * Installs a fresh HTTP client with no fakes. No test may reach the network: an unfaked request
+     * throws, and is also reported in tearDown(). Tests that need to drop earlier fakes call this
+     * instead of swapping in a plain Factory, which would switch the guard off.
+     */
+    public function resetHttpFakes(): void
+    {
+        $http = new GuardedHttpFactory($this->app->make(Dispatcher::class));
+        $http->preventStrayRequests();
+        Http::swap($http);
+
+        $this->http[] = $http;
+    }
+
+    /** @return list<string> Every unfaked request of this test, across all clients it installed. */
+    private function stray(): array
+    {
+        return array_merge(...array_map(fn (GuardedHttpFactory $http): array => $http->stray, $this->http));
+    }
 
     protected function getPackageProviders($app): array
     {

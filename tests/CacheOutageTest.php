@@ -3,7 +3,6 @@
 use Filament\Facades\Filament;
 use Filament\Notifications\Notification;
 use Illuminate\Cache\RateLimiter as CacheRateLimiter;
-use Illuminate\Http\Client\Factory;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
@@ -132,7 +131,7 @@ it('delivers a queued message without throttling while the rate limiter\'s cache
 it('lets a failed delivery through to the queue while the rate limiter\'s cache is down', function () {
     cacheGoesDown();
     rateLimiterGoesDown();
-    Http::swap(new Factory);
+    $this->resetHttpFakes();
     Http::fake(['*/sendMessage' => Http::response(['ok' => false, 'description' => 'Bad Gateway'], 502)]);
 
     // Only the limiter fails open: the job's own error still reaches the queue, to be retried.
@@ -143,7 +142,7 @@ it('lets a failed delivery through to the queue while the rate limiter\'s cache 
 
 it('lets a failed delivery through to the queue without blaming a working rate limiter', function () {
     RateLimiter::for(SendOpsMessage::RATE_LIMITER, fn (SendOpsMessage $job) => SendOpsMessage::limits($job));
-    Http::swap(new Factory);
+    $this->resetHttpFakes();
     Http::fake(['*/sendMessage' => Http::response(['ok' => false, 'description' => 'Bad Gateway'], 502)]);
     Log::spy();
 
@@ -187,7 +186,7 @@ it('changes nothing when a settings save cannot reach the cache', function () {
 it('explains a missing admin right while the cache is down', function () {
     Filament::setCurrentPanel('admin');
     $this->actingAs($this->admin());
-    Http::swap(new Factory);
+    $this->resetHttpFakes();
     Http::fake(['*/createChatInviteLink' => Http::response(['ok' => false, 'description' => 'Bad Request: not enough rights to manage chat invite link'], 400)]);
     cacheGoesDown();
     // Filament keeps its toasts in a cache too; with that one down no toast can show at all. Here

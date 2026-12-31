@@ -95,12 +95,14 @@ describe('page', function () {
     });
 
     it('shows where messages go', function () {
+        fakeBotRights();
         config(['queue.default' => 'database']);
 
         Livewire::test(OpsNotifyPage::class)->assertSee('database · default');
     });
 
     it('sends the test through the queue when a worker handles it', function () {
+        fakeBotRights();
         config(['queue.default' => 'database']);
         Queue::fake();
 
@@ -113,6 +115,7 @@ describe('page', function () {
     });
 
     it('can still send the test right away', function () {
+        fakeBotRights();
         config(['queue.default' => 'database']);
         Queue::fake();
         Http::fake(['*/sendMessage' => Http::response(['ok' => true, 'result' => ['message_id' => 1]])]);
@@ -125,6 +128,7 @@ describe('page', function () {
     });
 
     it('resends through the queue', function () {
+        fakeBotRights();
         Http::fake(['*/sendMessage' => Http::response(['ok' => false, 'description' => 'Bad Gateway'], 502)]);
         $failed = OpsMessage::make('build.failed')->send()->fresh();
 
