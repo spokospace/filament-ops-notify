@@ -7,9 +7,13 @@ use Filament\Forms\Components\Select;
 use Filament\Notifications\Notification;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Database\Events\QueryExecuted;
+use Illuminate\Database\Events\TransactionBeginning;
+use Illuminate\Database\Events\TransactionCommitted;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
@@ -610,12 +614,29 @@ describe('send id', function () {
         $state = (object) ['fail' => $fail];
 
         DB::listen(function (QueryExecuted $query) use ($state): void {
-            if ($state->fail && preg_match('/pragma_table|information_schema/i', $query->sql) === 1) {
+            if ($state->fail && preg_match('/pragma_table|information_schema|pg_attribute|pg_class/i', $query->sql) === 1) {
                 throw new RuntimeException('Schema is not readable');
             }
         });
 
         return $state;
+    }
+
+    /**
+     * Runs $run with the test's own transaction closed, as a queue worker or a request without
+     * one would, then clears the log rows it left behind.
+     */
+    function outsideTransaction(Closure $run): void
+    {
+        DB::rollBack();
+
+        try {
+            expect(DB::transactionLevel())->toBe(0);
+            $run();
+        } finally {
+            OpsNotifyLog::query()->delete();
+            DB::beginTransaction();
+        }
     }
 
     /** @return list<?string> The send id of every row, oldest first. */
@@ -871,18 +892,148 @@ describe('send id', function () {
         });
     });
 
+    // Inside the test's transaction, as a send from a transaction of the app's own: on
+    // PostgreSQL the failed insert must not abort it, or no row could follow.
     it('still writes the rows when the column goes away under a running process', function () {
         routeTo(['channels' => ['telegram', 'push']]);
         config(['queue.default' => 'database']);
         Queue::fake();
+        $level = DB::transactionLevel();
 
         OpsNotify::sendAll(OpsMessage::make('inquiry.created')->title('One'));
         sendIdMigration()->down();
         $logs = OpsNotify::sendAll(OpsMessage::make('inquiry.created')->title('Two'));
 
         Queue::assertPushed(SendOpsMessage::class, 4);
-        expect($logs)->toHaveCount(2)
+        expect($level)->toBeGreaterThan(0)
+            ->and(DB::transactionLevel())->toBe($level)
+            ->and($logs)->toHaveCount(2)
             ->and(OpsNotifyLog::query()->count())->toBe(4);
+    });
+
+    it('reports the failed insert, not the savepoint, when the savepoint is gone by then', function () {
+        routeTo(['channels' => ['telegram', 'push']]);
+        config(['queue.default' => 'database']);
+        Queue::fake();
+        Log::spy();
+        // A savepoint of the test's own, to return to at the end: PostgreSQL, which never
+        // loses a savepoint by itself, aborts the transaction when the rollback to it fails.
+        DB::beginTransaction();
+        $level = DB::transactionLevel();
+        // As a commit in between would on MySQL: the savepoint cannot be rolled back to any more.
+        OpsNotifyLog::created(function (OpsNotifyLog $log): void {
+            if ($log->channel === 'telegram') {
+                DB::unprepared('RELEASE SAVEPOINT ops_notify_log_insert');
+
+                throw new RuntimeException('Server has gone away');
+            }
+        });
+
+        try {
+            OpsNotify::sendAll(OpsMessage::make('inquiry.created'));
+        } finally {
+            OpsNotifyLog::flushEventListeners();
+        }
+
+        // The connection is not left a level too high, and the error is the insert's own.
+        expect(DB::transactionLevel())->toBe($level);
+        Log::shouldHaveReceived('warning')->withArgs(fn (string $line): bool => str_contains($line, 'Server has gone away'))->once();
+
+        // The other channel still gets its row and its job.
+        if (DB::getDriverName() !== 'pgsql') {
+            Queue::assertPushed(SendOpsMessage::class, 1);
+            expect(OpsNotifyLog::query()->where('channel', 'push')->count())->toBe(1);
+        }
+
+        DB::rollBack();
+    });
+
+    it('inserts without a savepoint when none can be set', function () {
+        routeTo(['channels' => ['telegram', 'push']]);
+        config(['queue.default' => 'database']);
+        Queue::fake();
+        $level = DB::transactionLevel();
+        // Laravel still counts a transaction that a raw COMMIT has ended: PostgreSQL then
+        // refuses the savepoint.
+        DB::unprepared('COMMIT');
+
+        try {
+            $logs = OpsNotify::sendAll(OpsMessage::make('inquiry.created'));
+
+            expect(DB::transactionLevel())->toBe($level)
+                ->and($logs)->toHaveCount(2)
+                ->and($logs[0]->send_id)->toBeString()->toBe($logs[1]->send_id)
+                ->and(OpsNotifyLog::query()->count())->toBe(2);
+        } finally {
+            OpsNotifyLog::query()->delete();
+            DB::unprepared('BEGIN');
+        }
+
+        Queue::assertPushed(SendOpsMessage::class, 2);
+    });
+
+    it('leaves the transaction events of the app alone and releases its savepoint', function () {
+        routeTo(['channels' => ['telegram', 'push']]);
+        config(['queue.default' => 'database']);
+        Queue::fake();
+        $events = 0;
+        Event::listen([TransactionBeginning::class, TransactionCommitted::class], function () use (&$events): void {
+            $events++;
+        });
+
+        $logs = OpsNotify::sendAll(OpsMessage::make('inquiry.created'));
+
+        expect($logs)->toHaveCount(2)
+            ->and($events)->toBe(0)
+            // Released: there is none left to release. In a savepoint, for PostgreSQL's sake.
+            ->and(fn () => DB::transaction(fn () => DB::unprepared('RELEASE SAVEPOINT ops_notify_log_insert')))->toThrow(QueryException::class)
+            ->and($events)->toBe(1);
+    });
+
+    it('still writes the rows when the column goes away outside a transaction', function () {
+        routeTo(['channels' => ['telegram', 'push']]);
+        config(['queue.default' => 'database']);
+        Queue::fake();
+
+        outsideTransaction(function () {
+            OpsNotify::sendAll(OpsMessage::make('inquiry.created')->title('One'));
+            sendIdMigration()->down();
+
+            try {
+                $logs = OpsNotify::sendAll(OpsMessage::make('inquiry.created')->title('Two'));
+
+                expect($logs)->toHaveCount(2)
+                    ->and(OpsNotifyLog::query()->count())->toBe(4);
+            } finally {
+                sendIdMigration()->up();
+            }
+        });
+
+        Queue::assertPushed(SendOpsMessage::class, 4);
+    });
+
+    it('keeps the transaction of the app usable when the insert fails for another reason', function () {
+        routeTo(['channels' => ['telegram', 'push']]);
+        config(['queue.default' => 'database']);
+        Queue::fake();
+        $level = DB::transactionLevel();
+        OpsNotifyLog::created(function (OpsNotifyLog $log): void {
+            if ($log->channel === 'telegram') {
+                throw new RuntimeException('Server has gone away');
+            }
+        });
+
+        try {
+            OpsNotify::sendAll(OpsMessage::make('inquiry.created'));
+        } finally {
+            OpsNotifyLog::flushEventListeners();
+        }
+
+        // The failed row went with its savepoint, and is not written a second time.
+        Queue::assertPushed(SendOpsMessage::class, 1);
+        expect($level)->toBeGreaterThan(0)
+            ->and(DB::transactionLevel())->toBe($level)
+            ->and(OpsNotifyLog::query()->pluck('channel')->all())->toBe(['push']);
     });
 
     it('sends without the id while the column cannot be checked, and asks again for the next message', function () {
@@ -919,14 +1070,17 @@ describe('send id', function () {
             }
         });
 
-        try {
-            OpsNotify::sendAll(OpsMessage::make('inquiry.created'));
-        } finally {
-            OpsNotifyLog::flushEventListeners();
-            $down->fail = false;
-        }
+        // Outside a transaction, where the failed insert is not undone.
+        outsideTransaction(function () use ($down) {
+            try {
+                OpsNotify::sendAll(OpsMessage::make('inquiry.created'));
+            } finally {
+                OpsNotifyLog::flushEventListeners();
+                $down->fail = false;
+            }
 
-        expect(OpsNotifyLog::query()->pluck('channel')->all())->toBe(['telegram', 'push']);
+            expect(OpsNotifyLog::query()->pluck('channel')->all())->toBe(['telegram', 'push']);
+        });
     });
 
     it('does not write a row twice when the insert fails for another reason', function () {
@@ -940,13 +1094,16 @@ describe('send id', function () {
             }
         });
 
-        try {
-            OpsNotify::sendAll(OpsMessage::make('inquiry.created'));
-        } finally {
-            OpsNotifyLog::flushEventListeners();
-        }
+        // Outside a transaction, where the failed insert is not undone.
+        outsideTransaction(function () {
+            try {
+                OpsNotify::sendAll(OpsMessage::make('inquiry.created'));
+            } finally {
+                OpsNotifyLog::flushEventListeners();
+            }
 
-        expect(OpsNotifyLog::query()->pluck('channel')->all())->toBe(['telegram', 'push']);
+            expect(OpsNotifyLog::query()->pluck('channel')->all())->toBe(['telegram', 'push']);
+        });
     });
 
     it('rolls the migration back and runs it again', function () {
