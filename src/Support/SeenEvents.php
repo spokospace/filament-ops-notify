@@ -2,6 +2,7 @@
 
 namespace Spokospace\OpsNotify\Support;
 
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
@@ -35,7 +36,8 @@ final class SeenEvents
     /**
      * Messages in a group of log rows. A message sent to several channels has one row per
      * channel, all with one `send_id`: those count once. A row without an id (one destination,
-     * or older than the column) is a message of its own.
+     * or older than the column) is a message of its own. Fast only while the rows come from an
+     * index in the order of the grouping, as the event counts do; see read() for titles.
      */
     private const MESSAGES = 'count(distinct send_id) + sum(case when send_id is null then 1 else 0 end)';
 
@@ -232,7 +234,7 @@ final class SeenEvents
         $ttl = self::CACHE_SECONDS;
 
         try {
-            $values = self::read($column, $limit, $event, self::hasSendId() ? self::MESSAGES : 'count(*)');
+            $values = self::read($column, $limit, $event, self::hasSendId());
         } catch (Throwable $e) {
             Log::warning('[ops-notify] Could not read recent events for Settings: '.$e->getMessage());
             [$values, $ttl] = [[], self::FAILED_CACHE_SECONDS];
@@ -267,20 +269,38 @@ final class SeenEvents
     }
 
     /**
-     * @param  literal-string  $aggregate  SQL that counts a group's messages.
+     * @param  bool  $bySend  Count messages, not rows: the table has the `send_id` column.
      * @return array<string, int>
      */
-    private static function read(string $column, int $limit, ?string $event, string $aggregate): array
+    private static function read(string $column, int $limit, ?string $event, bool $bySend): array
     {
-        return OpsNotifyLog::query()
-            ->where('created_at', '>=', self::since())
+        $since = self::since();
+
+        // Narrowed by indexed columns only, so the event counts are read from the index alone.
+        $rows = fn (): Builder => OpsNotifyLog::query()
+            ->where('created_at', '>=', $since)
             ->where('status', '!=', DeliveryStatus::Suppressed)
+            ->when($event !== null, fn (Builder $query) => $query->where('event', $event));
+
+        $query = $rows()
             ->whereNotNull($column)
             // Only for one event's titles: reading the payload of every row in the window
             // would give up the index that covers the event counts.
-            ->when($event !== null, fn ($query) => $query->where('event', $event)->whereNull('payload->'.OpsNotifyLog::DIGEST))
+            ->when($event !== null, fn (Builder $query) => $query->whereNull('payload->'.OpsNotifyLog::DIGEST));
+
+        // Titles are not in the index, so every row is read from the table, and a distinct
+        // count over rows that wide makes MySQL and MariaDB sort them and read each one again
+        // (4 times slower, measured). Counting only the first row of each send is the same
+        // number, and that row is found in the index.
+        if ($bySend && $event !== null) {
+            $first = $rows()->whereNotNull('send_id')->groupBy('send_id')->selectRaw('min(id)');
+
+            $query->where(fn (Builder $query) => $query->whereNull('send_id')->orWhereIn('id', $first));
+        }
+
+        return $query
             ->select("{$column} as value")
-            ->selectRaw($aggregate.' as aggregate')
+            ->selectRaw(($bySend && $event === null ? self::MESSAGES : 'count(*)').' as aggregate')
             ->groupBy($column)
             ->orderByDesc('aggregate')
             ->orderBy($column)

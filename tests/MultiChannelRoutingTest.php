@@ -660,6 +660,30 @@ describe('send id', function () {
             ->and(SeenEvents::titles())->toBe(['Old']);
     });
 
+    it('orders the suggested titles by messages, not by log rows', function () {
+        $row = fn (string $title, string $channel, ?string $sendId = null, DeliveryStatus $status = DeliveryStatus::Sent) => OpsNotifyLog::query()
+            ->create(['channel' => $channel, 'send_id' => $sendId, 'event' => 'bell', 'level' => 'info', 'title' => $title, 'payload' => [], 'status' => $status]);
+
+        // Two messages in four rows, then three messages in three rows.
+        foreach (['01JGAAAAAAAAAAAAAAAAAAAAAA', '01JGBBBBBBBBBBBBBBBBBBBBBB'] as $sendId) {
+            $row('Everywhere', 'telegram', $sendId);
+            $row('Everywhere', 'push', $sendId);
+        }
+        foreach (range(1, 3) as $i) {
+            $row('Telegram only', 'telegram');
+        }
+        // Held back on the first channel, sent on the second: still one message.
+        $row('Half held back', 'telegram', '01JGCCCCCCCCCCCCCCCCCCCCCC', DeliveryStatus::Suppressed);
+        $row('Half held back', 'push', '01JGCCCCCCCCCCCCCCCCCCCCCC');
+        // Held back everywhere: not counted.
+        $row('Held back', 'telegram', '01JGDDDDDDDDDDDDDDDDDDDDDD', DeliveryStatus::Suppressed);
+        $row('Held back', 'push', '01JGDDDDDDDDDDDDDDDDDDDDDD', DeliveryStatus::Suppressed);
+        config(['ops-notify.forward_database_notifications.default_event' => 'bell']);
+
+        expect(SeenEvents::titles())->toBe(['Telegram only', 'Everywhere', 'Half held back'])
+            ->and(SeenEvents::counts())->toBe(['bell' => 6]);
+    });
+
     it('gives the rows of one send the same id, and each send its own', function () {
         routeTo(['channels' => ['telegram', 'push']]);
         config(['queue.default' => 'database']);
@@ -838,25 +862,26 @@ describe('send id', function () {
     });
 
     it('rolls the migration back and runs it again', function () {
-        $index = 'ops_notify_logs_created_at_event_status';
+        $new = 'ops_notify_logs_event_created_at_status_send_id_index';
+        $old = 'ops_notify_logs_created_at_event_status_index';
 
         expect(Schema::hasColumn('ops_notify_logs', 'send_id'))->toBeTrue()
-            ->and(Schema::hasIndex('ops_notify_logs', "{$index}_send_id_index"))->toBeTrue()
-            ->and(Schema::hasIndex('ops_notify_logs', "{$index}_index"))->toBeFalse();
+            ->and(Schema::hasIndex('ops_notify_logs', $new))->toBeTrue()
+            ->and(Schema::hasIndex('ops_notify_logs', $old))->toBeFalse();
 
         sendIdMigration()->down();
         sendIdMigration()->down();
 
         expect(Schema::hasColumn('ops_notify_logs', 'send_id'))->toBeFalse()
-            ->and(Schema::hasIndex('ops_notify_logs', "{$index}_send_id_index"))->toBeFalse()
-            ->and(Schema::hasIndex('ops_notify_logs', "{$index}_index"))->toBeTrue();
+            ->and(Schema::hasIndex('ops_notify_logs', $new))->toBeFalse()
+            ->and(Schema::hasIndex('ops_notify_logs', $old))->toBeTrue();
 
         sendIdMigration()->up();
         sendIdMigration()->up();
 
         expect(Schema::hasColumn('ops_notify_logs', 'send_id'))->toBeTrue()
-            ->and(Schema::hasIndex('ops_notify_logs', "{$index}_send_id_index"))->toBeTrue()
-            ->and(Schema::hasIndex('ops_notify_logs', "{$index}_index"))->toBeFalse();
+            ->and(Schema::hasIndex('ops_notify_logs', $new))->toBeTrue()
+            ->and(Schema::hasIndex('ops_notify_logs', $old))->toBeFalse();
     });
 });
 
