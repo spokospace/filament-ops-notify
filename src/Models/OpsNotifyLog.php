@@ -15,6 +15,7 @@ use Spokospace\OpsNotify\Support\Destination;
  * @property int $id
  * @property string $direction
  * @property string $channel
+ * @property ?string $send_id Shared by the rows of one message sent to several channels; null otherwise.
  * @property ?string $topic
  * @property string $event
  * @property Level $level
