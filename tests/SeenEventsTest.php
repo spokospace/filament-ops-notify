@@ -6,6 +6,7 @@ use Filament\Forms\Components\Field;
 use Filament\Notifications\Notification;
 use Filament\Schemas\Components\Actions;
 use Filament\Schemas\Components\Text;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Spokospace\OpsNotify\Enums\DeliveryStatus;
@@ -147,8 +148,12 @@ it('says how many days the tags cover', function (int $days, string $locale, str
 
 it('suggests nothing when the history table is missing', function () {
     Schema::drop('ops_notify_logs');
+    Log::spy();
 
     expect(SeenEvents::counts())->toBe([]);
+    Log::shouldHaveReceived('warning')->withArgs(fn (string $line): bool => str_contains($line, 'Could not read recent events'))->once();
+    // The table is what is missing, not one column of it.
+    Log::shouldNotHaveReceived('warning', [Mockery::on(fn (string $line): bool => str_contains($line, 'send_id'))]);
 });
 
 it('lists recent events in Settings as tags and marks the ones no rule matches', function () {

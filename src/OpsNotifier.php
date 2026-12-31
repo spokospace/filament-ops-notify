@@ -25,6 +25,15 @@ class OpsNotifier
 {
     use Localizable;
 
+    /** Seconds before the log table is checked again for a `send_id` column it did not have. */
+    private const SEND_ID_RECHECK_SECONDS = 300;
+
+    /** Whether the log table has the `send_id` column; null until checked. */
+    private ?bool $hasSendId = null;
+
+    /** When $hasSendId was read. */
+    private int $sendIdCheckedAt = 0;
+
     public function __construct(
         private readonly ChannelManager $channels,
         private readonly SettingsStore $settings,
@@ -110,9 +119,10 @@ class OpsNotifier
         }
 
         $logs = [];
+        $sendId = $this->sendId($destinations);
 
         foreach ($destinations as $destination) {
-            if ($log = $this->sendThrough($message, $destination)) {
+            if ($log = $this->sendThrough($message, $destination, $sendId)) {
                 $logs[] = $log;
             }
         }
@@ -327,17 +337,19 @@ class OpsNotifier
     /**
      * One destination's share of send(): held back by the burst guard, or logged and queued.
      * Never throws, so the next destination still gets its turn.
+     *
+     * @param  string|null  $sendId  sendId() of the send this destination is one of.
      */
-    private function sendThrough(OpsMessage $message, Destination $destination): ?OpsNotifyLog
+    private function sendThrough(OpsMessage $message, Destination $destination, ?string $sendId = null): ?OpsNotifyLog
     {
         $log = null;
 
         try {
-            if ($this->heldBack($message, $destination, $log)) {
+            if ($this->heldBack($message, $destination, $log, $sendId)) {
                 return $log;
             }
 
-            $log = $this->createLog($message, $destination);
+            $log = $this->createLog($message, $destination, sendId: $sendId);
 
             // On the sync queue a failed delivery throws right here; the job has already marked
             // the row failed, so the caller still gets it back.
@@ -364,12 +376,13 @@ class OpsNotifier
 
         $logs = [];
         $failure = null;
+        $sendId = $this->sendId($destinations);
 
         foreach ($destinations as $destination) {
             $log = null;
 
             try {
-                $logs[] = $log = $this->createLog($message, $destination);
+                $logs[] = $log = $this->createLog($message, $destination, sendId: $sendId);
                 $this->deliver($message, $destination, $log);
             } catch (Throwable $e) {
                 $failure ??= $e;
@@ -424,7 +437,7 @@ class OpsNotifier
      * During a burst, logs the message as Suppressed instead of sending it, and schedules the
      * digest for the end of the window. Not on the sync queue, which cannot delay the digest.
      */
-    private function heldBack(OpsMessage $message, Destination $destination, ?OpsNotifyLog &$log): bool
+    private function heldBack(OpsMessage $message, Destination $destination, ?OpsNotifyLog &$log, ?string $sendId = null): bool
     {
         $guard = app(BurstGuard::class);
 
@@ -472,7 +485,7 @@ class OpsNotifier
             return false;
         }
 
-        $log = $this->createLog($message, $destination, DeliveryStatus::Suppressed);
+        $log = $this->createLog($message, $destination, DeliveryStatus::Suppressed, sendId: $sendId);
 
         return true;
     }
@@ -528,13 +541,27 @@ class OpsNotifier
             ->onQueue(config('ops-notify.queue.name'));
     }
 
-    private function createLog(OpsMessage $message, Destination $destination, DeliveryStatus $status = DeliveryStatus::Queued, bool $digest = false): ?OpsNotifyLog
+    /**
+     * The id the log rows of one send share, so a message that went to several channels is
+     * counted once (SeenEvents). Null for a single destination: its one row needs none.
+     *
+     * @param  list<Destination>  $destinations
+     */
+    private function sendId(array $destinations): ?string
+    {
+        return count($destinations) > 1 ? (string) Str::ulid() : null;
+    }
+
+    /**
+     * @param  string|null  $sendId  sendId(). Left out while the table has no such column yet.
+     */
+    private function createLog(OpsMessage $message, Destination $destination, DeliveryStatus $status = DeliveryStatus::Queued, bool $digest = false, ?string $sendId = null): ?OpsNotifyLog
     {
         if (! config('ops-notify.log.enabled')) {
             return null;
         }
 
-        return OpsNotifyLog::query()->create([
+        $row = [
             'channel' => $destination->channel,
             'topic' => $destination->topic,
             'event' => Str::limit($message->event, OpsNotifyLog::EVENT_LENGTH, ''),
@@ -544,6 +571,64 @@ class OpsNotifier
             'body' => Str::limit($message->body(), 10000) ?: null,
             'payload' => $message->toArray() + ($digest ? [OpsNotifyLog::DIGEST => true] : []),
             'status' => $status,
-        ]);
+        ];
+
+        if ($sendId === null || $this->logHasSendId() !== true) {
+            return OpsNotifyLog::query()->create($row);
+        }
+
+        try {
+            return OpsNotifyLog::query()->create($row + ['send_id' => $sendId]);
+        } catch (Throwable $e) {
+            // The column may have gone since it was last checked (a migration rolled back under
+            // a running worker). Only then is the row written again: with the column in place
+            // the failure has another cause, and the row may even exist already. The same goes
+            // when the check itself fails: a second insert could then be a second row.
+            $this->hasSendId = null;
+
+            if ($this->logHasSendId() !== false) {
+                throw $e;
+            }
+
+            return OpsNotifyLog::query()->create($row);
+        }
+    }
+
+    /**
+     * Whether the log table has the `send_id` column. An app that runs the migrations itself
+     * (ops-notify.run_migrations) may not have it yet: its rows are then written without the id
+     * rather than not at all. Asked before the insert instead of after a failed one, which
+     * would abort a transaction of the app's own on PostgreSQL.
+     *
+     * The answer is kept for the life of this instance; a "no" is checked again after a few
+     * minutes, so a worker picks the column up without a restart and warns only that often.
+     *
+     * @return bool|null Null when the table could not be asked. Not kept: the next row asks again.
+     */
+    private function logHasSendId(): ?bool
+    {
+        if ($this->hasSendId === true) {
+            return true;
+        }
+
+        if ($this->hasSendId === false && now()->getTimestamp() - $this->sendIdCheckedAt < self::SEND_ID_RECHECK_SECONDS) {
+            return false;
+        }
+
+        try {
+            $log = new OpsNotifyLog;
+            $this->hasSendId = $log->getConnection()->getSchemaBuilder()->hasColumn($log->getTable(), 'send_id');
+        } catch (Throwable) {
+            // Unknown: leave the id out of this row and ask again for the next one.
+            return null;
+        }
+
+        $this->sendIdCheckedAt = now()->getTimestamp();
+
+        if (! $this->hasSendId) {
+            Log::warning('[ops-notify] The '.$log->getTable().' table has no send_id column, so a message sent to several channels is counted once per channel in Settings. Run the package migrations.');
+        }
+
+        return $this->hasSendId;
     }
 }

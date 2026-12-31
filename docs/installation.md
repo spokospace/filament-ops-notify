@@ -42,6 +42,19 @@ migrations again first: `vendor:publish` adds the new ones and leaves the ones y
 
 - **1.4:** a nullable `chat_id` column on `ops_notify_invites`, so **Revoke** targets the chat an
   invite was created in. Links created before it are revoked in the chat set in Settings.
+- **1.4:** a nullable `send_id` column on `ops_notify_logs`, shared by the rows of one message sent
+  to [several channels](routing-and-topics.md#sending-an-event-to-several-channels), so Settings
+  counts that message once. The index `ops_notify_logs_created_at_event_status_index` is replaced
+  by `ops_notify_logs_event_created_at_status_send_id_index`. On MySQL and MariaDB both changes
+  are made online, without blocking writes to the log; adding the column is instant on current
+  versions (MySQL 8.0.12 and later, MariaDB 10.3 and later). Measured on MariaDB 10.11 with
+  3 million rows: 0.03 seconds for the column and 24 seconds for the index, about 8 seconds per
+  million rows. Until the migration runs, messages are sent and logged as before, without the
+  id: a message sent to several channels is then counted once per channel, and the application
+  log gets a warning about the missing column. The warning, and the one schema query behind it,
+  comes at most once per process every five minutes, not once per message: a queue worker
+  repeats it every five minutes, while under PHP-FPM each request that sends to several
+  channels logs it once. Rows written before the migration keep counting one each.
 
 The config file is optional. Most settings can be edited in the panel. See [Settings](settings.md).
 

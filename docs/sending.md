@@ -190,6 +190,8 @@ Every message becomes a queued `SendOpsMessage` job.
   If the worker running a digest is killed (out of memory, a deploy), the retried digest still
   reports the count, but late: about 5 and a half minutes after the kill at worst (a 5-minute
   lock, one 30 s wait), plus any queue delay.
+  A burst of an event sent to several channels logs one digest per channel, and Settings counts
+  each digest as a message of its own.
 - **Retries:** up to 5 real failures (timeouts, 5xx), with a backoff of 10 s, 30 s, 2 min and
   5 min. Waiting for the rate limit, or for Telegram's `retry_after` after a 429, does not count.
   A message still undelivered after `rate_limit.give_up_after_minutes` (60) is marked failed.
