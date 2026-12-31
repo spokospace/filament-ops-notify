@@ -183,6 +183,8 @@ Every message becomes a queued `SendOpsMessage` job.
   once the window's digest is on the queue: if the digest cannot be queued, messages go out and
   the next one over the limit tries again (after up to a minute, if the cache failed too). Nothing is held in the last 2 seconds of a window.
   Each window has its own count, so two windows in a row get two digests that add up.
+  A burst of an event sent to several channels logs one digest per channel, and Settings counts
+  each digest as a message of its own.
 - **Retries:** up to 5 real failures (timeouts, 5xx), with a backoff of 10 s, 30 s, 2 min and
   5 min. Waiting for the rate limit, or for Telegram's `retry_after` after a 429, does not count.
   A message still undelivered after `rate_limit.give_up_after_minutes` (60) is marked failed.

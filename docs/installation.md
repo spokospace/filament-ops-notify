@@ -42,6 +42,14 @@ migrations again first: `vendor:publish` adds the new ones and leaves the ones y
 
 - **1.4:** a nullable `chat_id` column on `ops_notify_invites`, so **Revoke** targets the chat an
   invite was created in. Links created before it are revoked in the chat set in Settings.
+- **1.5:** a nullable `send_id` column on `ops_notify_logs`, shared by the rows of one message sent
+  to [several channels](routing-and-topics.md#sending-an-event-to-several-channels), so Settings
+  counts that message once. The index `ops_notify_logs_created_at_event_status_index` is replaced
+  by `ops_notify_logs_created_at_event_status_send_id_index`; on a large table, building it takes
+  a while. Until the migration runs, messages are sent and logged as before, without the id: a
+  message sent to several channels is then counted once per channel, and the application log
+  gets a warning about the missing column (every few minutes per process, not per message). Rows
+  written before the migration keep counting one each.
 
 The config file is optional. Most settings can be edited in the panel. See [Settings](settings.md).
 

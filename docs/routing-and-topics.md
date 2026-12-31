@@ -41,7 +41,8 @@ The history on the plugin's page shows each message's event. Settings also sugge
 **Pattern** field offers the 30 most frequent event names of the last 30 days (or fewer days, if
 `log.prune_after_days` is lower), together with the wildcard form of each prefix
 (`inquiry.created` also offers `inquiry.*`). Under the list, each event is a tag with its message
-count, e.g. `inquiry.created (12)`. Messages held back during a burst are not counted.
+count, e.g. `inquiry.created (12)`. A message sent to several channels counts once. Messages held
+back during a burst are not counted.
 
 - **Grey:** a rule gives the event a topic. Hover or focus the tag to see it (`→ Inquiries #3`).
 - **Amber**, `inquiry.created (12, no topic in rules)`: no rule matches the event, or its rule has
@@ -120,7 +121,8 @@ Only `enabled => false` silences an event.
 With a `channels` list:
 
 - **Each channel is a separate delivery**, with its own row in the history and its own queued job,
-  rate limit, retries and burst guard. A channel that fails does not hold up the others, and
+  rate limit, retries and burst guard. The rows of one message share a `send_id`, which is how
+  Settings counts the message once. A channel that fails does not hold up the others, and
   **Resend** on a failed row sends to that row's channel only, not to the others again.
   It follows the rules as they are now, so a rule you have fixed since (a mistyped channel, a
   deleted topic) is used: an event that now has one destination goes there, and one with several
