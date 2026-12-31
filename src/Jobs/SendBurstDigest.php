@@ -4,6 +4,8 @@ namespace Spokospace\OpsNotify\Jobs;
 
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Queue\Jobs\SyncJob;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use Spokospace\OpsNotify\Enums\DeliveryStatus;
 use Spokospace\OpsNotify\Enums\Level;
@@ -25,8 +27,23 @@ class SendBurstDigest implements ShouldQueue
     /** Titles listed in the digest. */
     private const TOP_TITLES = 5;
 
-    /** The held count is only cleared once the digest is queued, so a failed run can retry it. */
-    public int $tries = 3;
+    /** Seconds before a digest that found its window's lock busy looks again. */
+    public const LOCK_RETRY_SECONDS = 30;
+
+    /**
+     * Failed runs allowed. The held count is only cleared once the digest is queued, so a failed
+     * run can retry it.
+     */
+    public int $maxExceptions = 3;
+
+    /**
+     * Attempts in all. Waiting for a busy lock uses one each (see handle()), and a dead owner
+     * frees the lock only after BurstGuard::DIGEST_LOCK_SECONDS: 300 / 30 = 10 waits, the run
+     * that then reports, the owner's own killed attempt when this is its redelivery, and the 3
+     * failed runs above. Not retryUntil(): it would count from the dispatch, and a backed-up
+     * worker running the digest late would find it expired before the first attempt.
+     */
+    public int $tries = 15;
 
     /**
      * @param  string|null  $key  The burst counter's key, when it is not just the event name.
@@ -46,9 +63,36 @@ class SendBurstDigest implements ShouldQueue
     {
         $event = $this->key ?? $this->event;
 
-        // While another digest of this window holds the lock, it is reporting the count (or will,
-        // when its job is retried): this one has nothing to add.
-        $guard->digestLock($event, $this->windowStartedAt)->get(fn () => $this->report($notifier, $guard, $event));
+        $lock = $guard->digestLock($event, $this->windowStartedAt);
+
+        if ($lock->get()) {
+            try {
+                $this->report($notifier, $guard, $event);
+            } finally {
+                $lock->release();
+            }
+
+            return;
+        }
+
+        // Another digest of this window holds the lock. Once the count is gone it has reported
+        // it, and this one has nothing to add.
+        if (($held = $guard->heldCount($event, $this->windowStartedAt)) === 0) {
+            return;
+        }
+
+        // The count is still there: the owner is at work, or its worker was killed and the lock
+        // stays until it expires. Ending here would lose the count in the second case (the
+        // messages are logged as Suppressed and no digest ever reports them), so look again
+        // later: by then the count is cleared, or the lock is free and this job reports it.
+        if ($this->job === null || $this->job instanceof SyncJob) {
+            // Nothing to release to: release() does nothing without a real queue.
+            Log::warning('[ops-notify] Burst digest of "'.$this->event.'" is locked by another run; '.$held.' held messages go unreported if that run died.');
+
+            return;
+        }
+
+        $this->release(self::LOCK_RETRY_SECONDS);
     }
 
     private function report(OpsNotifier $notifier, BurstGuard $guard, string $event): void
